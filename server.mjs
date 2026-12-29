@@ -1,0 +1,1667 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const SESSIONS_DIR = path.join(__dirname, 'sessions');
+const INSTALLED_SKILLS_DIR = path.join(__dirname, 'installed-skills');
+const INSTALLED_PLUGINS_DIR = path.join(__dirname, 'installed-plugins');
+const PORT = Number(process.env.PORT || 3085);
+const HOST = process.env.HOST || '127.0.0.1';
+const OLLAMA_BASE = (process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/$/, '');
+
+const DEFAULT_WORKSPACE = (() => {
+  const dshWs = path.join(os.homedir(), 'OneDrive', 'Documents', 'deepseek-harness', 'default-workspace');
+  if (fs.existsSync(dshWs)) return dshWs;
+  return __dirname;
+})();
+
+fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+fs.mkdirSync(PUBLIC_DIR, { recursive: true });
+fs.mkdirSync(INSTALLED_SKILLS_DIR, { recursive: true });
+fs.mkdirSync(INSTALLED_PLUGINS_DIR, { recursive: true });
+
+// ---------------------------------------------------------------------------
+// Environment Discovery (Ollama, Claude Code, DeepSeek Harness)
+// ---------------------------------------------------------------------------
+function findExecutable(candidates) {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function whereExe(name) {
+  try {
+    const out = execFileSync(process.platform === 'win32' ? 'where.exe' : 'which', [name], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+    const first = out.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+    return first || null;
+  } catch {
+    return null;
+  }
+}
+
+function detectClaudeBinary(customPath) {
+  const home = os.homedir();
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const found = findExecutable([
+    customPath,
+    whereExe('claude'),
+    path.join(home, '.local', 'bin', 'claude.exe'),
+    path.join(home, '.local', 'bin', 'New folder', 'claude.exe'),
+    path.join(home, '.claude', 'local', 'claude.exe'),
+    path.join(appData, 'npm', 'claude.cmd'),
+    path.join(localAppData, 'Programs', 'claude', 'claude.exe'),
+  ]);
+  return found;
+}
+
+function detectDshBinary() {
+  const home = os.homedir();
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  return findExecutable([
+    whereExe('dsh'),
+    path.join(appData, 'npm', 'dsh.cmd'),
+    path.join(home, '.local', 'bin', 'dsh.exe'),
+  ]);
+}
+
+function detectOllamaBinary() {
+  const home = os.homedir();
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  return findExecutable([
+    whereExe('ollama'),
+    path.join(localAppData, 'Programs', 'Ollama', 'ollama.exe'),
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// Append-Only Session Trajectory Store (JSONL — DeepSeek Harness style)
+// ---------------------------------------------------------------------------
+function sessionFile(sessionId) {
+  const safe = String(sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  return path.join(SESSIONS_DIR, `${safe}.jsonl`);
+}
+
+function appendEvent(sessionId, event) {
+  const record = {
+    seq: Date.now(),
+    ts: new Date().toISOString(),
+    ...event,
+  };
+  fs.appendFileSync(sessionFile(sessionId), JSON.stringify(record) + '\n', 'utf8');
+  return record;
+}
+
+function readSessionEvents(sessionId) {
+  const file = sessionFile(sessionId);
+  if (!fs.existsSync(file)) return [];
+  return fs
+    .readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+
+function listSessions() {
+  if (!fs.existsSync(SESSIONS_DIR)) return [];
+  const files = fs.readdirSync(SESSIONS_DIR).filter((f) => f.endsWith('.jsonl'));
+  const sessions = files.map((file) => {
+    const id = file.replace(/\.jsonl$/, '');
+    const full = path.join(SESSIONS_DIR, file);
+    const stat = fs.statSync(full);
+    const events = readSessionEvents(id);
+    const firstUser = events.find((e) => e.type === 'user_message');
+    const lastModel = [...events].reverse().find((e) => e.model)?.model || '';
+    const turns = events.filter((e) => e.type === 'user_message').length;
+    const toolCalls = events.filter((e) => e.type === 'tool_call').length;
+    return {
+      id,
+      title: firstUser ? String(firstUser.content).slice(0, 72) : 'Untitled Lab Session',
+      model: lastModel,
+      turns,
+      toolCalls,
+      eventsCount: events.length,
+      updatedAt: stat.mtime.toISOString(),
+    };
+  });
+  return sessions.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+}
+
+// ---------------------------------------------------------------------------
+// Harness Plugins / Tools (Modular "Everything is a Plugin" Architecture)
+// ---------------------------------------------------------------------------
+const HARNESS_PLUGINS = {
+  fs_list: {
+    id: 'fs_list',
+    name: 'Workspace Directory List',
+    category: 'filesystem',
+    description: 'Inspect files and folders inside the active workspace directory.',
+    schema: {
+      type: 'function',
+      function: {
+        name: 'fs_list',
+        description: 'List files and directories inside a path relative to the workspace root.',
+        parameters: {
+          type: 'object',
+          properties: {
+            relPath: { type: 'string', description: 'Relative subdirectory path (default ".")' },
+          },
+        },
+      },
+    },
+    async execute(args, ctx) {
+      const target = safeWorkspacePath(ctx.workspace, args?.relPath || '.');
+      if (!fs.existsSync(target)) return { error: `Path not found: ${target}` };
+      const entries = fs.readdirSync(target, { withFileTypes: true }).slice(0, 100);
+      return {
+        path: target,
+        entries: entries.map((e) => ({
+          name: e.name,
+          type: e.isDirectory() ? 'dir' : 'file',
+        })),
+      };
+    },
+  },
+
+  fs_read: {
+    id: 'fs_read',
+    name: 'Workspace File Reader',
+    category: 'filesystem',
+    description: 'Read text file contents from the active workspace (up to 16 KB).',
+    schema: {
+      type: 'function',
+      function: {
+        name: 'fs_read',
+        description: 'Read a text file inside the active workspace.',
+        parameters: {
+          type: 'object',
+          properties: {
+            relPath: { type: 'string', description: 'Relative path to the file to read.' },
+          },
+          required: ['relPath'],
+        },
+      },
+    },
+    async execute(args, ctx) {
+      const target = safeWorkspacePath(ctx.workspace, args?.relPath || '');
+      if (!fs.existsSync(target)) return { error: `File not found: ${target}` };
+      const raw = fs.readFileSync(target, 'utf8');
+      const truncated = raw.length > 16000;
+      return {
+        path: target,
+        content: truncated ? raw.slice(0, 16000) + '\n...[truncated]' : raw,
+        bytes: Buffer.byteLength(raw, 'utf8'),
+      };
+    },
+  },
+
+  fs_write: {
+    id: 'fs_write',
+    name: 'Workspace File Writer',
+    category: 'filesystem',
+    description: 'Create or update files inside the active workspace.',
+    schema: {
+      type: 'function',
+      function: {
+        name: 'fs_write',
+        description: 'Write content to a file inside the active workspace.',
+        parameters: {
+          type: 'object',
+          properties: {
+            relPath: { type: 'string', description: 'Relative file path to create or overwrite.' },
+            content: { type: 'string', description: 'Full text content to write.' },
+          },
+          required: ['relPath', 'content'],
+        },
+      },
+    },
+    async execute(args, ctx) {
+      const target = safeWorkspacePath(ctx.workspace, args?.relPath || '');
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, String(args?.content ?? ''), 'utf8');
+      return { ok: true, path: target, bytes: Buffer.byteLength(String(args?.content ?? ''), 'utf8') };
+    },
+  },
+
+  ollama_inspect: {
+    id: 'ollama_inspect',
+    name: 'Ollama Brain Inspector',
+    category: 'runtime',
+    description: 'Query local Ollama for installed models and currently loaded VRAM brains.',
+    schema: {
+      type: 'function',
+      function: {
+        name: 'ollama_inspect',
+        description: 'Inspect local Ollama models, running VRAM models, and version.',
+        parameters: {
+          type: 'object',
+          properties: {},
+        },
+      },
+    },
+    async execute() {
+      const [tagsRes, psRes] = await Promise.all([
+        fetch(`${OLLAMA_BASE}/api/tags`).then((r) => r.json()).catch(() => ({ models: [] })),
+        fetch(`${OLLAMA_BASE}/api/ps`).then((r) => r.json()).catch(() => ({ models: [] })),
+      ]);
+      return {
+        ollamaUrl: OLLAMA_BASE,
+        installed: (tagsRes.models || []).map((m) => ({
+          name: m.name,
+          sizeGB: m.size ? +(m.size / 1e9).toFixed(2) : 0,
+          family: m.details?.family || '',
+          params: m.details?.parameter_size || '',
+        })),
+        running: (psRes.models || []).map((m) => ({ name: m.name, sizeVramGB: m.size_vram ? +(m.size_vram / 1e9).toFixed(2) : 0 })),
+      };
+    },
+  },
+
+  shell_exec: {
+    id: 'shell_exec',
+    name: 'Workspace Shell Runner',
+    category: 'execution',
+    description: 'Run a short shell command inside the workspace and capture stdout/stderr.',
+    schema: {
+      type: 'function',
+      function: {
+        name: 'shell_exec',
+        description: 'Execute a shell command inside the active workspace directory (15s timeout).',
+        parameters: {
+          type: 'object',
+          properties: {
+            command: { type: 'string', description: 'Shell command to run.' },
+          },
+          required: ['command'],
+        },
+      },
+    },
+    async execute(args, ctx) {
+      const cmd = String(args?.command || '').trim();
+      if (!cmd) return { error: 'Empty command' };
+      return new Promise((resolve) => {
+        const isWin = process.platform === 'win32';
+        const child = spawn(isWin ? 'powershell.exe' : 'sh', isWin ? ['-NoProfile', '-Command', cmd] : ['-c', cmd], {
+          cwd: ctx.workspace,
+          windowsHide: true,
+        });
+        let stdout = '';
+        let stderr = '';
+        const timer = setTimeout(() => {
+          child.kill();
+          resolve({ error: 'Command timed out after 15s', stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 4000) });
+        }, 15000);
+        child.stdout.on('data', (d) => (stdout += d.toString()));
+        child.stderr.on('data', (d) => (stderr += d.toString()));
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          resolve({ exitCode: code, stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 4000) });
+        });
+        child.on('error', (err) => {
+          clearTimeout(timer);
+          resolve({ error: err.message });
+        });
+      });
+    },
+  },
+
+  claude_delegate: {
+    id: 'claude_delegate',
+    name: 'Claude Code × Ollama Delegate',
+    category: 'agent-bridge',
+    description: 'Delegate a coding subtask to Claude Code routed through your local Ollama model ($0 API cost).',
+    schema: {
+      type: 'function',
+      function: {
+        name: 'claude_delegate',
+        description: 'Run Claude Code CLI in headless mode backed by local Ollama to solve a coding subtask.',
+        parameters: {
+          type: 'object',
+          properties: {
+            prompt: { type: 'string', description: 'Clear task prompt for Claude Code.' },
+            model: { type: 'string', description: 'Optional Ollama model name (defaults to current lab model).' },
+          },
+          required: ['prompt'],
+        },
+      },
+    },
+    async execute(args, ctx) {
+      const bin = detectClaudeBinary(ctx.claudePath);
+      if (!bin) {
+        return { error: 'Claude Code CLI binary not found. Configure path in the Claude Code Bridge tab.' };
+      }
+      const model = args?.model || ctx.model;
+      return runClaudeHeadlessOnce({
+        claudeBin: bin,
+        model,
+        prompt: String(args?.prompt || ''),
+        workspace: ctx.workspace,
+      });
+    },
+  },
+};
+
+function safeWorkspacePath(workspace, relPath) {
+  const root = path.resolve(workspace || DEFAULT_WORKSPACE);
+  const resolved = path.resolve(root, relPath || '.');
+  if (!resolved.toLowerCase().startsWith(root.toLowerCase())) {
+    throw new Error(`Path escapes workspace boundary: ${relPath}`);
+  }
+  return resolved;
+}
+
+function runClaudeHeadlessOnce({ claudeBin, model, prompt, workspace }) {
+  return new Promise((resolve) => {
+    const env = {
+      ...process.env,
+      ANTHROPIC_BASE_URL: OLLAMA_BASE,
+      ANTHROPIC_AUTH_TOKEN: 'ollama',
+      ANTHROPIC_API_KEY: '',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    };
+    const isCmd = claudeBin.toLowerCase().endsWith('.cmd') || claudeBin.toLowerCase().endsWith('.bat');
+    const args = ['-p', prompt, '--model', model, '--output-format', 'json'];
+    const child = spawn(claudeBin, args, {
+      cwd: workspace,
+      env,
+      shell: isCmd,
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      resolve({ error: 'Claude Code timed out (90s)', stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 2000) });
+    }, 90000);
+    child.stdout.on('data', (d) => (stdout += d.toString()));
+    child.stderr.on('data', (d) => (stderr += d.toString()));
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        resolve({ exitCode: code, model, bridge: OLLAMA_BASE, result: parsed.result || parsed });
+      } catch {
+        resolve({ exitCode: code, model, bridge: OLLAMA_BASE, stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 2000) });
+      }
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ error: err.message });
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Helpers
+// ---------------------------------------------------------------------------
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (chunk) => {
+      data += chunk;
+      if (data.length > 5_000_000) {
+        reject(new Error('Body too large'));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try {
+        resolve(JSON.parse(data));
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function startSse(res) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'Access-Control-Allow-Origin': '*',
+  });
+  return (event, data) => {
+    if (res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+}
+
+// Parse inline <think>...</think> tags when models emit reasoning inline in content
+function createThinkTagSplitter() {
+  let inThink = false;
+  let buffer = '';
+  return function push(chunk) {
+    buffer += chunk;
+    const out = { thinking: '', content: '' };
+    while (buffer.length > 0) {
+      if (!inThink) {
+        const idx = buffer.indexOf('<think>');
+        if (idx === -1) {
+          // keep trailing partial '<think' safely
+          const partial = buffer.lastIndexOf('<');
+          if (partial !== -1 && '<think>'.startsWith(buffer.slice(partial))) {
+            out.content += buffer.slice(0, partial);
+            buffer = buffer.slice(partial);
+          } else {
+            out.content += buffer;
+            buffer = '';
+          }
+          break;
+        }
+        out.content += buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 7);
+        inThink = true;
+      } else {
+        const idx = buffer.indexOf('</think>');
+        if (idx === -1) {
+          const partial = buffer.lastIndexOf('<');
+          if (partial !== -1 && '</think>'.startsWith(buffer.slice(partial))) {
+            out.thinking += buffer.slice(0, partial);
+            buffer = buffer.slice(partial);
+          } else {
+            out.thinking += buffer;
+            buffer = '';
+          }
+          break;
+        }
+        out.thinking += buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 8);
+        inThink = false;
+      }
+    }
+    return out;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// API Route Handlers
+// ---------------------------------------------------------------------------
+async function handleStatus(res, urlObj) {
+  const customClaude = urlObj.searchParams.get('claudePath') || '';
+  let ollamaOnline = false;
+  let ollamaVersion = null;
+  let models = [];
+  let running = [];
+  let error = null;
+
+  try {
+    const [verRes, tagsRes, psRes] = await Promise.all([
+      fetch(`${OLLAMA_BASE}/api/version`, { signal: AbortSignal.timeout(3000) }),
+      fetch(`${OLLAMA_BASE}/api/tags`, { signal: AbortSignal.timeout(4000) }),
+      fetch(`${OLLAMA_BASE}/api/ps`, { signal: AbortSignal.timeout(3000) }),
+    ]);
+    if (verRes.ok) ollamaVersion = (await verRes.json()).version;
+    if (tagsRes.ok) models = (await tagsRes.json()).models || [];
+    if (psRes.ok) running = (await psRes.json()).models || [];
+    ollamaOnline = true;
+  } catch (err) {
+    error = err.message;
+  }
+
+  const claudeBin = detectClaudeBinary(customClaude);
+  const dshBin = detectDshBinary();
+  const ollamaBin = detectOllamaBinary();
+
+  sendJson(res, 200, {
+    ollama: {
+      online: ollamaOnline,
+      baseUrl: OLLAMA_BASE,
+      version: ollamaVersion,
+      binary: ollamaBin,
+      modelsCount: models.length,
+      models,
+      running,
+      error,
+    },
+    claude: {
+      installed: Boolean(claudeBin),
+      binary: claudeBin,
+      anthropicBridgeUrl: OLLAMA_BASE,
+    },
+    dsh: {
+      installed: Boolean(dshBin),
+      binary: dshBin,
+      defaultWorkspace: DEFAULT_WORKSPACE,
+    },
+    plugins: Object.values(HARNESS_PLUGINS).map(({ id, name, category, description }) => ({
+      id,
+      name,
+      category,
+      description,
+    })),
+  });
+}
+
+async function handleOllamaShow(req, res) {
+  try {
+    const { model } = await readBody(req);
+    const upstream = await fetch(`${OLLAMA_BASE}/api/show`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: model }),
+    });
+    const json = await upstream.json();
+    sendJson(res, upstream.status, json);
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+}
+
+async function handleOllamaPull(req, res) {
+  const send = startSse(res);
+  try {
+    const { model } = await readBody(req);
+    if (!model) {
+      send('error', { message: 'Model name is required' });
+      return res.end();
+    }
+    send('pull_start', { model, endpoint: `${OLLAMA_BASE}/api/pull` });
+
+    const upstream = await fetch(`${OLLAMA_BASE}/api/pull`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: model, stream: true }),
+    });
+
+    if (!upstream.ok || !upstream.body) {
+      const txt = await upstream.text();
+      send('error', { message: `Ollama pull failed (${upstream.status}): ${txt}` });
+      return res.end();
+    }
+
+    const reader = upstream.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const chunk = JSON.parse(line);
+          send('pull_progress', chunk);
+          if (chunk.error) {
+            send('error', { message: chunk.error });
+          }
+        } catch {
+          // ignore malformed line
+        }
+      }
+    }
+    send('pull_done', { model });
+  } catch (err) {
+    send('error', { message: err.message });
+  } finally {
+    res.end();
+  }
+}
+
+async function handleHarnessRun(req, res) {
+  const send = startSse(res);
+  try {
+    const body = await readBody(req);
+    const sessionId = body.sessionId || `lab-${crypto.randomBytes(4).toString('hex')}`;
+    const model = body.model;
+    const prompt = String(body.prompt || '').trim();
+    const systemPrompt = String(
+      body.systemPrompt ||
+        'You are DeepSeek Harness ("Into the Unknown"), a transparent local AI research & engineering agent running on Ollama. Think clearly, use enabled workspace tools when helpful, and explain your findings concisely.'
+    );
+    const enabledPlugins = Array.isArray(body.enabledPlugins) ? body.enabledPlugins : ['fs_list', 'fs_read', 'ollama_inspect'];
+    const enabledSkills = Array.isArray(body.enabledSkills) ? body.enabledSkills : [];
+    const workspace = body.workspace && fs.existsSync(body.workspace) ? body.workspace : DEFAULT_WORKSPACE;
+    const think = body.think !== false;
+    const temperature = typeof body.temperature === 'number' ? body.temperature : 0.6;
+    const numCtx = typeof body.numCtx === 'number' ? body.numCtx : 16384;
+    const maxSteps = Math.min(Number(body.maxSteps || 5), 8);
+    const claudePath = body.claudePath || '';
+
+    if (!model || !prompt) {
+      send('error', { message: 'Both model and prompt are required.' });
+      return res.end();
+    }
+
+    // Inject any enabled GitHub-installed SKILL.md instructions into the harness system prompt
+    let composedSystemPrompt = systemPrompt;
+    const loadedSkillNames = [];
+    for (const skillId of enabledSkills) {
+      const safeId = String(skillId).replace(/[^a-zA-Z0-9._-]/g, '');
+      const skillFile = path.join(INSTALLED_SKILLS_DIR, safeId, 'SKILL.md');
+      if (fs.existsSync(skillFile)) {
+        const content = fs.readFileSync(skillFile, 'utf8').slice(0, 8000);
+        composedSystemPrompt += `\n\n--- ACTIVE GITHUB SKILL: ${safeId} ---\n${content}`;
+        loadedSkillNames.push(safeId);
+      }
+    }
+
+    // Reconstruct prior conversation from append-only log or passed history
+    const priorMessages = Array.isArray(body.messages) ? body.messages : [];
+    const messages = [
+      { role: 'system', content: composedSystemPrompt },
+      ...priorMessages,
+      { role: 'user', content: prompt },
+    ];
+
+    const activeToolSchemas = enabledPlugins
+      .map((id) => HARNESS_PLUGINS[id]?.schema)
+      .filter(Boolean);
+
+    send('session_init', {
+      sessionId,
+      model,
+      workspace,
+      enabledPlugins,
+      enabledSkills: loadedSkillNames,
+      endpoint: `${OLLAMA_BASE}/api/chat`,
+    });
+
+    appendEvent(sessionId, {
+      type: 'user_message',
+      model,
+      workspace,
+      enabledPlugins,
+      content: prompt,
+    });
+
+    let allowTools = activeToolSchemas.length > 0;
+    let allowThinkParam = think;
+
+    for (let step = 1; step <= maxSteps; step++) {
+      send('stage', { stage: 'assemble', step, label: `Step ${step}: Harness assembling context + ${allowTools ? activeToolSchemas.length : 0} plugins` });
+
+      const requestPayload = {
+        model,
+        messages,
+        stream: true,
+        options: {
+          temperature,
+          num_ctx: numCtx,
+        },
+      };
+      if (allowTools) requestPayload.tools = activeToolSchemas;
+      if (allowThinkParam) requestPayload.think = true;
+
+      send('wire_request', {
+        step,
+        url: `${OLLAMA_BASE}/api/chat`,
+        method: 'POST',
+        payload: {
+          ...requestPayload,
+          messagesCount: messages.length,
+          toolsCount: requestPayload.tools?.length || 0,
+        },
+      });
+
+      send('stage', { stage: 'brain', step, label: `Step ${step}: Streaming from local Ollama (${model})` });
+
+      let upstream = await fetch(`${OLLAMA_BASE}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestPayload),
+      });
+
+      // Automatic graceful fallback if a model rejects tools or think parameter
+      if (!upstream.ok) {
+        const errText = await upstream.text();
+        if (allowTools && /does not support tools/i.test(errText)) {
+          allowTools = false;
+          delete requestPayload.tools;
+          send('harness_notice', {
+            step,
+            message: `Model "${model}" does not support native function-calling tools — harness automatically switched to direct reasoning mode.`,
+          });
+          upstream = await fetch(`${OLLAMA_BASE}/api/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(requestPayload),
+          });
+        } else if (allowThinkParam && /does not support thinking|unknown field.*think/i.test(errText)) {
+          allowThinkParam = false;
+          delete requestPayload.think;
+          send('harness_notice', {
+            step,
+            message: `Model "${model}" does not accept the native "think" flag — harness switched to standard streaming + <think> tag detection.`,
+          });
+          upstream = await fetch(`${OLLAMA_BASE}/api/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(requestPayload),
+          });
+        } else {
+          send('error', { message: `Ollama HTTP ${upstream.status}: ${errText}` });
+          return res.end();
+        }
+      }
+
+      if (!upstream.ok || !upstream.body) {
+        const errText = await upstream.text();
+        send('error', { message: `Ollama HTTP ${upstream.status}: ${errText}` });
+        return res.end();
+      }
+
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      const splitter = createThinkTagSplitter();
+      let buf = '';
+      let fullThinking = '';
+      let fullContent = '';
+      let toolCalls = [];
+      let finalChunk = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          let chunk;
+          try {
+            chunk = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (chunk.error) {
+            send('error', { message: chunk.error });
+            return res.end();
+          }
+          const msg = chunk.message || {};
+          if (msg.thinking) {
+            fullThinking += msg.thinking;
+            send('thinking_delta', { step, delta: msg.thinking });
+          }
+          if (msg.content) {
+            const split = splitter(msg.content);
+            if (split.thinking) {
+              fullThinking += split.thinking;
+              send('thinking_delta', { step, delta: split.thinking });
+            }
+            if (split.content) {
+              fullContent += split.content;
+              send('content_delta', { step, delta: split.content });
+            }
+          }
+          if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+            toolCalls = toolCalls.concat(msg.tool_calls);
+          }
+          if (chunk.done) {
+            finalChunk = chunk;
+          }
+        }
+      }
+
+      const evalTokens = finalChunk?.eval_count || 0;
+      const evalNs = finalChunk?.eval_duration || 0;
+      const promptTokens = finalChunk?.prompt_eval_count || 0;
+      const totalMs = finalChunk?.total_duration ? Math.round(finalChunk.total_duration / 1e6) : 0;
+      const tokPerSec = evalNs > 0 ? +((evalTokens / evalNs) * 1e9).toFixed(1) : 0;
+
+      const metrics = {
+        step,
+        model,
+        promptTokens,
+        evalTokens,
+        tokPerSec,
+        totalMs,
+        estimatedCostUsd: 0,
+      };
+      send('turn_metrics', metrics);
+
+      const assistantMsg = { role: 'assistant', content: fullContent };
+      if (toolCalls.length > 0) assistantMsg.tool_calls = toolCalls;
+      messages.push(assistantMsg);
+
+      appendEvent(sessionId, {
+        type: 'assistant_turn',
+        step,
+        model,
+        thinking: fullThinking,
+        content: fullContent,
+        toolCalls,
+        metrics,
+      });
+
+      if (toolCalls.length === 0) {
+        send('stage', { stage: 'done', step, label: 'Trajectory logged to append-only JSONL' });
+        break;
+      }
+
+      // Execute tool calls via modular plugins
+      send('stage', { stage: 'tools', step, label: `Executing ${toolCalls.length} plugin tool call(s)` });
+      for (const tc of toolCalls) {
+        const fnName = tc.function?.name;
+        const rawArgs = tc.function?.arguments;
+        const args = typeof rawArgs === 'string' ? (() => { try { return JSON.parse(rawArgs); } catch { return {}; } })() : (rawArgs || {});
+
+        send('tool_call', { step, name: fnName, args });
+        appendEvent(sessionId, { type: 'tool_call', step, name: fnName, args });
+
+        const plugin = HARNESS_PLUGINS[fnName];
+        let result;
+        if (!plugin || !enabledPlugins.includes(fnName)) {
+          result = { error: `Plugin "${fnName}" is not enabled.` };
+        } else {
+          try {
+            result = await plugin.execute(args, { workspace, model, claudePath });
+          } catch (err) {
+            result = { error: err.message };
+          }
+        }
+
+        send('tool_result', { step, name: fnName, result });
+        appendEvent(sessionId, { type: 'tool_result', step, name: fnName, result });
+
+        messages.push({
+          role: 'tool',
+          name: fnName,
+          content: JSON.stringify(result),
+        });
+      }
+    }
+
+    send('done', { sessionId });
+  } catch (err) {
+    send('error', { message: err.message });
+  } finally {
+    res.end();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code × Ollama Bridge Endpoints
+// ---------------------------------------------------------------------------
+async function handleClaudeTestAnthropic(req, res) {
+  try {
+    const { model } = await readBody(req);
+    if (!model) return sendJson(res, 400, { error: 'Model is required' });
+
+    const reqPayload = {
+      model,
+      max_tokens: 96,
+      messages: [
+        { role: 'user', content: 'Respond with one short sentence confirming you are answering through Ollama\'s Anthropic Messages API bridge.' },
+      ],
+    };
+
+    const started = Date.now();
+    const upstream = await fetch(`${OLLAMA_BASE}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': 'ollama',
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(reqPayload),
+    });
+
+    const elapsedMs = Date.now() - started;
+    const rawText = await upstream.text();
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = { raw: rawText };
+    }
+
+    sendJson(res, 200, {
+      ok: upstream.ok,
+      status: upstream.status,
+      elapsedMs,
+      endpoint: `${OLLAMA_BASE}/v1/messages`,
+      requestHeaders: {
+        'Content-Type': 'application/json',
+        'x-api-key': 'ollama',
+        'anthropic-version': '2023-06-01',
+      },
+      requestBody: reqPayload,
+      responseBody: parsed,
+    });
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: err.message });
+  }
+}
+
+async function handleClaudeRun(req, res) {
+  const send = startSse(res);
+  try {
+    const body = await readBody(req);
+    const model = String(body.model || '').trim();
+    const prompt = String(body.prompt || '').trim();
+    const workspace = body.workspace && fs.existsSync(body.workspace) ? body.workspace : DEFAULT_WORKSPACE;
+    const claudeBin = detectClaudeBinary(body.claudePath || '');
+
+    if (!model || !prompt) {
+      send('error', { message: 'Model and prompt are required.' });
+      return res.end();
+    }
+    if (!claudeBin) {
+      send('error', {
+        message:
+          'Claude Code binary was not found. Install it or paste the exact path to claude.exe in the Claude Code Binary field.',
+      });
+      return res.end();
+    }
+
+    const injectedEnv = {
+      ANTHROPIC_BASE_URL: OLLAMA_BASE,
+      ANTHROPIC_AUTH_TOKEN: 'ollama',
+      ANTHROPIC_API_KEY: '',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    };
+
+    const args = ['-p', prompt, '--model', model, '--output-format', 'stream-json', '--verbose'];
+
+    send('claude_start', {
+      binary: claudeBin,
+      args,
+      workspace,
+      model,
+      injectedEnv,
+    });
+
+    const isCmd = claudeBin.toLowerCase().endsWith('.cmd') || claudeBin.toLowerCase().endsWith('.bat');
+    const child = spawn(claudeBin, args, {
+      cwd: workspace,
+      env: { ...process.env, ...injectedEnv },
+      shell: isCmd,
+      windowsHide: true,
+    });
+
+    req.on('close', () => {
+      if (!child.killed) child.kill();
+    });
+
+    let stdoutBuf = '';
+    child.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk.toString();
+      const lines = stdoutBuf.split('\n');
+      stdoutBuf = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed);
+          send('claude_event', parsed);
+        } catch {
+          send('claude_raw', { stream: 'stdout', text: trimmed });
+        }
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      const text = chunk.toString().trim();
+      if (text) send('claude_raw', { stream: 'stderr', text });
+    });
+
+    await new Promise((resolve) => {
+      child.on('close', (code) => {
+        if (stdoutBuf.trim()) {
+          try {
+            send('claude_event', JSON.parse(stdoutBuf.trim()));
+          } catch {
+            send('claude_raw', { stream: 'stdout', text: stdoutBuf.trim() });
+          }
+        }
+        send('claude_done', { exitCode: code });
+        resolve();
+      });
+      child.on('error', (err) => {
+        send('error', { message: err.message });
+        resolve();
+      });
+    });
+  } catch (err) {
+    send('error', { message: err.message });
+  } finally {
+    res.end();
+  }
+}
+
+async function handleGenerateDshConfig(req, res) {
+  try {
+    const { model, contextWindow = 16384, maxTokens = 4096 } = await readBody(req);
+    const chosen = model || 'deepseek-v4.1-flash:cloud';
+    const patchYaml = `# Save as cordis.patch.yml in your deepseek-harness config directory
+# Set $env:OLLAMA_API_KEY="ollama" before launching dsh
+- id: llm-pi-ai
+  config:
+    providers:
+      ollama:
+        baseURL: ${OLLAMA_BASE}/v1
+        apiKeyEnv: OLLAMA_API_KEY
+        models:
+          - id: ${chosen}
+            name: ${chosen} (Local Ollama)
+            api: openai-completions
+            contextWindow: ${contextWindow}
+            maxTokens: ${maxTokens}
+
+- id: agent-default-model
+  config:
+    provider: ollama
+    model: ${chosen}
+`;
+    const claudePs = `$env:ANTHROPIC_BASE_URL="${OLLAMA_BASE}"
+$env:ANTHROPIC_AUTH_TOKEN="ollama"
+$env:ANTHROPIC_API_KEY=""
+claude --model ${chosen}`;
+
+    const ollamaLaunchClaude = `ollama launch claude --model ${chosen}`;
+    const ollamaLaunchDsh = `ollama launch dsh --model ${chosen}`;
+
+    sendJson(res, 200, {
+      model: chosen,
+      patchYaml,
+      claudePs,
+      ollamaLaunchClaude,
+      ollamaLaunchDsh,
+    });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Plugins, Skills & Marketplaces Hub (Claude Code & DeepSeek Harness)
+// ---------------------------------------------------------------------------
+const GH_CACHE = new Map();
+const GH_CACHE_TTL_MS = 5 * 60 * 1000;
+
+const PROVEN_GITHUB_REPOS = [
+  {
+    owner: 'anthropics',
+    repo: 'claude-plugins-official',
+    ecosystem: 'claude-code',
+    kind: 'Official Marketplace',
+    badge: 'OFFICIAL ANTHROPIC',
+    summary: 'Anthropic-managed official Claude Code plugin marketplace (marketplace.json catalog, workflow commands, LSPs, integrations).',
+    installHint: '/plugin marketplace add anthropics/claude-plugins-official',
+  },
+  {
+    owner: 'anthropics',
+    repo: 'skills',
+    ecosystem: 'both',
+    kind: 'Agent Skills (SKILL.md)',
+    badge: 'OFFICIAL SKILLS',
+    summary: 'Official Anthropic Agent Skills repository — reusable SKILL.md packages that work in Claude Code and can be loaded directly into DeepSeek Lab.',
+    installHint: '/plugin marketplace add anthropics/skills',
+  },
+  {
+    owner: 'deepseek-ai',
+    repo: 'deepseek-harness',
+    ecosystem: 'deepseek-harness',
+    kind: 'Official Core + Plugins',
+    badge: 'OFFICIAL DEEPSEEK',
+    summary: 'Official DeepSeek Harness (dsh) built on the Cordis "everything is a plugin" architecture — sessions, sandboxes, tools, and MCP.',
+    installHint: 'npx @deepseek-ai/dsh web',
+  },
+  {
+    owner: 'modelcontextprotocol',
+    repo: 'servers',
+    ecosystem: 'both',
+    kind: 'Official MCP Servers',
+    badge: 'OFFICIAL MCP',
+    summary: 'Official Model Context Protocol reference servers (Filesystem, Git, Fetch, Memory, Time, etc.) proven to work with both Claude Code and DeepSeek Harness.',
+    installHint: 'claude mcp add <name> -- npx -y @modelcontextprotocol/server-<name>',
+  },
+  {
+    owner: 'anthropics',
+    repo: 'knowledge-work-plugins',
+    ecosystem: 'claude-code',
+    kind: 'Official Plugin Bundle',
+    badge: 'OFFICIAL ANTHROPIC',
+    summary: 'Open-source Claude Code plugins for research, specs, productivity, and team workflows.',
+    installHint: '/plugin marketplace add anthropics/knowledge-work-plugins',
+  },
+  {
+    owner: 'hesreallyhim',
+    repo: 'awesome-claude-code',
+    ecosystem: 'claude-code',
+    kind: 'Curated Directory',
+    badge: 'COMMUNITY PROVEN',
+    summary: 'Community-vetted index of proven Claude Code skills, hooks, slash commands, orchestrators, and plugins.',
+    installHint: 'Inspect README for verified plugin links',
+  },
+];
+
+function ghHeaders(token) {
+  const h = {
+    'User-Agent': 'DeepSeek-Lab-Into-The-Unknown/1.0',
+    Accept: 'application/vnd.github+json',
+  };
+  const auth = token || process.env.GITHUB_TOKEN || '';
+  if (auth) h.Authorization = `Bearer ${auth}`;
+  return h;
+}
+
+async function ghFetchJson(url, token) {
+  const cacheKey = `${url}::${token ? 'auth' : 'pub'}`;
+  const cached = GH_CACHE.get(cacheKey);
+  if (cached && Date.now() - cached.at < GH_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const res = await fetch(url, { headers: ghHeaders(token), signal: AbortSignal.timeout(12000) });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`GitHub API ${res.status}: ${txt.slice(0, 220)}`);
+  }
+  const data = await res.json();
+  GH_CACHE.set(cacheKey, { at: Date.now(), data });
+  return data;
+}
+
+async function ghFetchRaw(owner, repo, branch, filePath, token) {
+  const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${filePath}`;
+  const res = await fetch(rawUrl, { headers: { 'User-Agent': 'DeepSeek-Lab/1.0', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, signal: AbortSignal.timeout(10000) });
+  if (!res.ok) return null;
+  return await res.text();
+}
+
+function parseSkillFrontmatter(md, fallbackName) {
+  const match = String(md || '').match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  let name = fallbackName;
+  let description = '';
+  if (match) {
+    const fm = match[1];
+    const n = fm.match(/^name:\s*(.+)$/m);
+    const d = fm.match(/^description:\s*(.+)$/m);
+    if (n) name = n[1].trim().replace(/^['"]|['"]$/g, '');
+    if (d) description = d[1].trim().replace(/^['"]|['"]$/g, '');
+  }
+  return { name, description };
+}
+
+function listInstalledLabSkills() {
+  if (!fs.existsSync(INSTALLED_SKILLS_DIR)) return [];
+  const dirs = fs.readdirSync(INSTALLED_SKILLS_DIR, { withFileTypes: true }).filter((d) => d.isDirectory());
+  return dirs
+    .map((d) => {
+      const skillMd = path.join(INSTALLED_SKILLS_DIR, d.name, 'SKILL.md');
+      const metaPath = path.join(INSTALLED_SKILLS_DIR, d.name, 'source.json');
+      if (!fs.existsSync(skillMd)) return null;
+      const raw = fs.readFileSync(skillMd, 'utf8');
+      const parsed = parseSkillFrontmatter(raw, d.name);
+      let source = null;
+      if (fs.existsSync(metaPath)) {
+        try { source = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch {}
+      }
+      return {
+        id: d.name,
+        name: parsed.name || d.name,
+        description: parsed.description || 'Installed GitHub skill',
+        path: skillMd,
+        bytes: Buffer.byteLength(raw, 'utf8'),
+        source,
+      };
+    })
+    .filter(Boolean);
+}
+
+function listClonedPlugins() {
+  if (!fs.existsSync(INSTALLED_PLUGINS_DIR)) return [];
+  return fs
+    .readdirSync(INSTALLED_PLUGINS_DIR, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => {
+      const full = path.join(INSTALLED_PLUGINS_DIR, d.name);
+      const stat = fs.statSync(full);
+      let repoUrl = '';
+      try {
+        const gitCfg = path.join(full, '.git', 'config');
+        if (fs.existsSync(gitCfg)) {
+          const m = fs.readFileSync(gitCfg, 'utf8').match(/url\s*=\s*(.+)/);
+          if (m) repoUrl = m[1].trim();
+        }
+      } catch {}
+      return {
+        name: d.name,
+        path: full,
+        repoUrl,
+        updatedAt: stat.mtime.toISOString(),
+      };
+    });
+}
+
+function readLocalClaudePluginsSummary() {
+  const pluginsDir = path.join(os.homedir(), '.claude', 'plugins');
+  const out = { installed: [], marketplaces: [], pluginsDir };
+  try {
+    const instFile = path.join(pluginsDir, 'installed_plugins.json');
+    if (fs.existsSync(instFile)) {
+      const raw = JSON.parse(fs.readFileSync(instFile, 'utf8'));
+      const pluginsObj = raw.plugins || raw;
+      if (pluginsObj && typeof pluginsObj === 'object') {
+        out.installed = Object.entries(pluginsObj).map(([key, val]) => ({
+          id: key,
+          version: Array.isArray(val) ? val[0]?.version : val?.version || '',
+          scope: Array.isArray(val) ? val[0]?.scope : val?.scope || '',
+        }));
+      }
+    }
+  } catch {}
+  try {
+    const mktFile = path.join(pluginsDir, 'known_marketplaces.json');
+    if (fs.existsSync(mktFile)) {
+      const raw = JSON.parse(fs.readFileSync(mktFile, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        out.marketplaces = Object.entries(raw).map(([key, val]) => ({
+          id: key,
+          source: val?.source?.repo || val?.source?.url || val?.installLocation || '',
+        }));
+      }
+    }
+  } catch {}
+  return out;
+}
+
+async function handleGithubLocal(res) {
+  sendJson(res, 200, {
+    proven: PROVEN_GITHUB_REPOS,
+    labSkills: listInstalledLabSkills(),
+    clonedPlugins: listClonedPlugins(),
+    claudeLocal: readLocalClaudePluginsSummary(),
+    hasGit: Boolean(whereExe('git')),
+    skillsDir: INSTALLED_SKILLS_DIR,
+    pluginsDir: INSTALLED_PLUGINS_DIR,
+  });
+}
+
+async function handleGithubSearch(res, urlObj) {
+  const rawQuery = (urlObj.searchParams.get('q') || '').trim();
+  const preset = urlObj.searchParams.get('preset') || 'all';
+  const token = urlObj.searchParams.get('token') || '';
+
+  let query = rawQuery;
+  if (!query) {
+    if (preset === 'deepseek') {
+      query = 'deepseek-harness in:name,description,topics';
+    } else if (preset === 'claude') {
+      query = 'claude-code plugin in:name,description,topics';
+    } else if (preset === 'mcp') {
+      query = 'mcp-server in:name,description,topics';
+    } else if (preset === 'skills') {
+      query = 'claude skills SKILL.md';
+    } else {
+      query = 'claude-code plugins';
+    }
+  } else if (preset === 'deepseek') {
+    query = `${query} deepseek-harness`;
+  } else if (preset === 'claude') {
+    query = `${query} claude-code`;
+  } else if (preset === 'mcp') {
+    query = `${query} mcp server`;
+  } else if (preset === 'skills') {
+    query = `${query} SKILL.md`;
+  }
+
+  try {
+    const apiUrl = `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&sort=stars&order=desc&per_page=18`;
+    const data = await ghFetchJson(apiUrl, token);
+    const items = (data.items || []).map((r) => ({
+      fullName: r.full_name,
+      owner: r.owner?.login,
+      repo: r.name,
+      description: r.description || '',
+      stars: r.stargazers_count,
+      forks: r.forks_count,
+      language: r.language || '',
+      license: r.license?.spdx_id || '',
+      topics: r.topics || [],
+      defaultBranch: r.default_branch || 'main',
+      htmlUrl: r.html_url,
+      updatedAt: r.pushed_at || r.updated_at,
+    }));
+    sendJson(res, 200, { query, totalCount: data.total_count || items.length, items });
+  } catch (err) {
+    sendJson(res, 502, { error: err.message, query, items: [] });
+  }
+}
+
+async function handleGithubInspect(res, urlObj) {
+  const owner = (urlObj.searchParams.get('owner') || '').replace(/[^a-zA-Z0-9._-]/g, '');
+  const repo = (urlObj.searchParams.get('repo') || '').replace(/[^a-zA-Z0-9._-]/g, '');
+  const token = urlObj.searchParams.get('token') || '';
+
+  if (!owner || !repo) return sendJson(res, 400, { error: 'owner and repo are required' });
+
+  try {
+    const meta = await ghFetchJson(`https://api.github.com/repos/${owner}/${repo}`, token);
+    const branch = meta.default_branch || 'main';
+
+    // Fetch root tree (non-recursive first + recursive shallow check)
+    const rootItems = await ghFetchJson(`https://api.github.com/repos/${owner}/${repo}/contents`, token).catch(() => []);
+    const rootNames = new Set(Array.isArray(rootItems) ? rootItems.map((i) => i.name) : []);
+
+    // Try reading README, marketplace.json, plugin.json, package.json, and discovering SKILL.md files
+    const [readmeTxt, mkt1, mkt2, pkgTxt, treeData] = await Promise.all([
+      ghFetchRaw(owner, repo, branch, 'README.md', token),
+      ghFetchRaw(owner, repo, branch, '.claude-plugin/marketplace.json', token),
+      ghFetchRaw(owner, repo, branch, 'marketplace.json', token),
+      ghFetchRaw(owner, repo, branch, 'package.json', token),
+      ghFetchJson(`https://api.github.com/repos/${owner}/${repo}/git/trees/${branch}?recursive=1`, token).catch(() => ({ tree: [] })),
+    ]);
+
+    let marketplace = null;
+    const rawMkt = mkt1 || mkt2;
+    if (rawMkt) {
+      try {
+        const parsed = JSON.parse(rawMkt);
+        marketplace = {
+          name: parsed.name || repo,
+          description: parsed.metadata?.description || parsed.description || '',
+          plugins: (parsed.plugins || []).slice(0, 80).map((p) => ({
+            name: p.name,
+            description: p.description || '',
+            source: typeof p.source === 'string' ? p.source : p.source?.url || '',
+            category: p.category || '',
+            version: p.version || '',
+          })),
+        };
+      } catch {}
+    }
+
+    const treeEntries = Array.isArray(treeData?.tree) ? treeData.tree : [];
+    const skillFiles = treeEntries
+      .filter((t) => t.type === 'blob' && /(^|\/)SKILL\.md$/i.test(t.path))
+      .slice(0, 60)
+      .map((t) => {
+        const parts = t.path.split('/');
+        const folder = parts.length > 1 ? parts[parts.length - 2] : repo;
+        return { name: folder, path: t.path };
+      });
+
+    const detectedTypes = [];
+    if (marketplace) detectedTypes.push('Claude Code Marketplace');
+    if (rootNames.has('.claude-plugin')) detectedTypes.push('Claude Code Plugin');
+    if (skillFiles.length > 0) detectedTypes.push(`Agent Skills (${skillFiles.length})`);
+    if (pkgTxt && /deepseek|cordis|dsh/i.test(pkgTxt)) detectedTypes.push('DeepSeek Harness / Cordis');
+    if (pkgTxt && /modelcontextprotocol/i.test(pkgTxt)) detectedTypes.push('MCP Server');
+    if (detectedTypes.length === 0) detectedTypes.push('GitHub Repository');
+
+    sendJson(res, 200, {
+      owner,
+      repo,
+      fullName: meta.full_name,
+      description: meta.description || '',
+      stars: meta.stargazers_count,
+      forks: meta.forks_count,
+      license: meta.license?.spdx_id || 'Unknown',
+      defaultBranch: branch,
+      htmlUrl: meta.html_url,
+      pushedAt: meta.pushed_at,
+      topics: meta.topics || [],
+      detectedTypes,
+      marketplace,
+      skillFiles,
+      readmePreview: (readmeTxt || 'No README.md found.').slice(0, 7000),
+      commands: {
+        claudeMarketplaceAdd: `/plugin marketplace add ${owner}/${repo}`,
+        gitClone: `git clone --depth 1 https://github.com/${owner}/${repo}.git`,
+      },
+    });
+  } catch (err) {
+    sendJson(res, 502, { error: err.message });
+  }
+}
+
+async function handleGithubInstallSkill(req, res) {
+  try {
+    const { owner, repo, branch = 'main', skillPath, skillName, alsoClaude = true, token = '' } = await readBody(req);
+    if (!owner || !repo || !skillPath) {
+      return sendJson(res, 400, { error: 'owner, repo, and skillPath are required' });
+    }
+    const content = await ghFetchRaw(owner, repo, branch, skillPath, token);
+    if (!content) {
+      return sendJson(res, 404, { error: `Could not fetch ${skillPath} from ${owner}/${repo}` });
+    }
+
+    const parsed = parseSkillFrontmatter(content, skillName || repo);
+    const safeId = String(skillName || parsed.name || repo)
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'skill';
+
+    const targetDir = path.join(INSTALLED_SKILLS_DIR, safeId);
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(path.join(targetDir, 'SKILL.md'), content, 'utf8');
+    fs.writeFileSync(
+      path.join(targetDir, 'source.json'),
+      JSON.stringify({ owner, repo, branch, skillPath, installedAt: new Date().toISOString() }, null, 2),
+      'utf8'
+    );
+
+    let claudeSkillPath = null;
+    if (alsoClaude) {
+      const claudeDir = path.join(os.homedir(), '.claude', 'skills', safeId);
+      fs.mkdirSync(claudeDir, { recursive: true });
+      claudeSkillPath = path.join(claudeDir, 'SKILL.md');
+      fs.writeFileSync(claudeSkillPath, content, 'utf8');
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      id: safeId,
+      name: parsed.name || safeId,
+      description: parsed.description,
+      labPath: path.join(targetDir, 'SKILL.md'),
+      claudeSkillPath,
+    });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+}
+
+async function handleGithubClone(req, res) {
+  try {
+    const { owner, repo, targetMode = 'plugins', workspace } = await readBody(req);
+    const safeOwner = String(owner || '').replace(/[^a-zA-Z0-9._-]/g, '');
+    const safeRepo = String(repo || '').replace(/[^a-zA-Z0-9._-]/g, '');
+    if (!safeOwner || !safeRepo) return sendJson(res, 400, { error: 'Valid owner and repo are required' });
+
+    const baseDir =
+      targetMode === 'workspace' && workspace && fs.existsSync(workspace)
+        ? workspace
+        : INSTALLED_PLUGINS_DIR;
+    const dest = path.join(baseDir, safeRepo);
+
+    if (fs.existsSync(dest)) {
+      return sendJson(res, 200, {
+        ok: true,
+        alreadyExists: true,
+        path: dest,
+        message: `Repository already cloned at ${dest}`,
+      });
+    }
+
+    const url = `https://github.com/${safeOwner}/${safeRepo}.git`;
+    const result = await new Promise((resolve) => {
+      const child = spawn('git', ['clone', '--depth', '1', url, dest], { windowsHide: true });
+      let out = '';
+      let err = '';
+      const timer = setTimeout(() => {
+        child.kill();
+        resolve({ code: -1, out, err: 'git clone timed out after 60s' });
+      }, 60000);
+      child.stdout.on('data', (d) => (out += d.toString()));
+      child.stderr.on('data', (d) => (err += d.toString()));
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ code, out, err });
+      });
+      child.on('error', (e) => {
+        clearTimeout(timer);
+        resolve({ code: -1, out, err: e.message });
+      });
+    });
+
+    if (result.code !== 0) {
+      return sendJson(res, 500, { error: result.err || 'git clone failed', output: result.out });
+    }
+    sendJson(res, 200, { ok: true, path: dest, url, output: (result.out + '\n' + result.err).trim() });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+}
+
+async function handleDeleteSkill(res, skillId) {
+  const safeId = String(skillId || '').replace(/[^a-zA-Z0-9._-]/g, '');
+  const dir = path.join(INSTALLED_SKILLS_DIR, safeId);
+  if (safeId && fs.existsSync(dir)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  sendJson(res, 200, { ok: true, id: safeId });
+}
+
+// ---------------------------------------------------------------------------
+// Static File Serving
+// ---------------------------------------------------------------------------
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+function serveStatic(req, res, pathname) {
+  const rel = pathname === '/' ? '/index.html' : pathname;
+  const full = path.resolve(PUBLIC_DIR, '.' + rel);
+  if (!full.startsWith(PUBLIC_DIR) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+    return;
+  }
+  const ext = path.extname(full).toLowerCase();
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Cache-Control': 'no-store',
+  });
+  fs.createReadStream(full).pipe(res);
+}
+
+// ---------------------------------------------------------------------------
+// Main HTTP Server
+// ---------------------------------------------------------------------------
+const server = http.createServer(async (req, res) => {
+  const urlObj = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
+  const { pathname } = urlObj;
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    });
+    return res.end();
+  }
+
+  try {
+    if (req.method === 'GET' && pathname === '/api/status') {
+      return await handleStatus(res, urlObj);
+    }
+    if (req.method === 'POST' && pathname === '/api/ollama/show') {
+      return await handleOllamaShow(req, res);
+    }
+    if (req.method === 'POST' && pathname === '/api/ollama/pull') {
+      return await handleOllamaPull(req, res);
+    }
+    if (req.method === 'POST' && pathname === '/api/harness/run') {
+      return await handleHarnessRun(req, res);
+    }
+    if (req.method === 'GET' && pathname === '/api/sessions') {
+      return sendJson(res, 200, { sessions: listSessions() });
+    }
+    if (req.method === 'GET' && pathname.startsWith('/api/sessions/')) {
+      const id = decodeURIComponent(pathname.slice('/api/sessions/'.length));
+      return sendJson(res, 200, { id, events: readSessionEvents(id) });
+    }
+    if (req.method === 'DELETE' && pathname.startsWith('/api/sessions/')) {
+      const id = decodeURIComponent(pathname.slice('/api/sessions/'.length));
+      const f = sessionFile(id);
+      if (fs.existsSync(f)) fs.unlinkSync(f);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && pathname === '/api/claude/test-anthropic') {
+      return await handleClaudeTestAnthropic(req, res);
+    }
+    if (req.method === 'POST' && pathname === '/api/claude/run') {
+      return await handleClaudeRun(req, res);
+    }
+    if (req.method === 'POST' && pathname === '/api/config/generate') {
+      return await handleGenerateDshConfig(req, res);
+    }
+    if (req.method === 'GET' && pathname === '/api/github/local') {
+      return await handleGithubLocal(res);
+    }
+    if (req.method === 'GET' && pathname === '/api/github/search') {
+      return await handleGithubSearch(res, urlObj);
+    }
+    if (req.method === 'GET' && pathname === '/api/github/inspect') {
+      return await handleGithubInspect(res, urlObj);
+    }
+    if (req.method === 'POST' && pathname === '/api/github/install-skill') {
+      return await handleGithubInstallSkill(req, res);
+    }
+    if (req.method === 'POST' && pathname === '/api/github/clone') {
+      return await handleGithubClone(req, res);
+    }
+    if (req.method === 'DELETE' && pathname.startsWith('/api/github/skills/')) {
+      const id = decodeURIComponent(pathname.slice('/api/github/skills/'.length));
+      return await handleDeleteSkill(res, id);
+    }
+    serveStatic(req, res, pathname);
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`\n  DEEPSEEK LAB // INTO THE UNKNOWN`);
+  console.log(`  Web UI:      http://${HOST}:${PORT}`);
+  console.log(`  Ollama API:  ${OLLAMA_BASE}`);
+  console.log(`  Workspace:   ${DEFAULT_WORKSPACE}\n`);
+});

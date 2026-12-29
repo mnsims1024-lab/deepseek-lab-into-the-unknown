@@ -1,0 +1,9 @@
+{
+  "name": "deepseek-lab-into-the-unknown",
+  "version": "1.0.0",
+  "description": "DeepSeek Lab (Into the Unknown) — Local Agent Harness, Ollama Brain Puller, and Claude Code x Ollama Bridge",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}

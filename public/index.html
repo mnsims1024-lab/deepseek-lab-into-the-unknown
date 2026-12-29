@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeepSeek Lab — Into the Unknown</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="grid-plane"></div>
+    <div class="glow glow-cyan"></div>
+    <div class="glow glow-cobalt"></div>
+  </div>
+
+  <!-- Top Telemetry Command Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 36 36" fill="none">
+          <circle cx="18" cy="18" r="16" stroke="currentColor" stroke-width="1.4" stroke-dasharray="3 3" opacity="0.55"/>
+          <path d="M9 21.5C11.5 14 16.5 10.5 23.5 10.5C21.5 14.5 21 17 24.5 19.5C21 23 15 24.5 9 21.5Z" fill="url(#dsGrad)" stroke="#7DD3FC" stroke-width="1.2"/>
+          <circle cx="19.5" cy="15.5" r="1.5" fill="#050914"/>
+          <defs>
+            <linearGradient id="dsGrad" x1="9" y1="10" x2="25" y2="24" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#38BDF8"/>
+              <stop offset="1" stop-color="#4D6BFE"/>
+            </linearGradient>
+          </defs>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-title">DEEPSEEK LAB <span class="brand-sep">//</span> <span class="brand-sub">INTO THE UNKNOWN</span></div>
+        <div class="brand-caption">Local Agent Harness · Ollama Brain Runtime · Claude Code Bridge</div>
+      </div>
+    </div>
+
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-tab active" data-tab="lab" role="tab" aria-selected="true">
+        <span class="tab-dot"></span>Agent Lab
+      </button>
+      <button class="nav-tab" data-tab="brains" role="tab" aria-selected="false">
+        <span class="tab-dot"></span>Brain Puller
+      </button>
+      <button class="nav-tab" data-tab="claude" role="tab" aria-selected="false">
+        <span class="tab-dot"></span>Claude Code Bridge
+      </button>
+      <button class="nav-tab" data-tab="github" role="tab" aria-selected="false">
+        <span class="tab-dot"></span>GitHub Plugins
+      </button>
+      <button class="nav-tab" data-tab="blueprint" role="tab" aria-selected="false">
+        <span class="tab-dot"></span>How It Works
+      </button>
+    </nav>
+
+    <div class="telemetry-pills">
+      <div class="pill" id="ollamaStatusPill" title="Local Ollama daemon connection">
+        <span class="status-led" id="ollamaLed"></span>
+        <span id="ollamaStatusText">Connecting Ollama…</span>
+      </div>
+      <div class="pill pill-emerald" title="All inference runs through your local Ollama endpoint">
+        <span class="mono">$0.00</span> LOCAL
+      </div>
+      <button class="icon-btn" id="refreshStatusBtn" title="Refresh Ollama &amp; CLI status">↻</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- ================================================================ -->
+    <!-- VIEW 1: AGENT LAB (DeepSeek Harness Clone + Live X-Ray)          -->
+    <!-- ================================================================ -->
+    <section class="view active" id="view-lab">
+      <div class="lab-grid">
+        <!-- Left Rail: Workspace, Plugins, Sessions -->
+        <aside class="panel rail-left">
+          <div class="panel-section">
+            <div class="section-head">
+              <h3>Workspace Sandbox</h3>
+              <span class="badge">DSH</span>
+            </div>
+            <input type="text" id="workspaceInput" class="mono-input" placeholder="Workspace folder path..." />
+            <p class="hint">Pre-pointed to your <code>deepseek-harness</code> workspace when present.</p>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-head">
+              <h3>Harness Plugins</h3>
+              <span class="badge" id="pluginActiveCount">0 active</span>
+            </div>
+            <div id="pluginList" class="plugin-list"></div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-head">
+              <h3>GitHub Skills</h3>
+              <button class="mini-btn" id="openGithubHubBtn">+ Browse</button>
+            </div>
+            <div id="labSkillsList" class="plugin-list compact-list">
+              <div class="empty-mini">Install skills in GitHub Plugins tab to inject into your local brain.</div>
+            </div>
+          </div>
+
+          <div class="panel-section sessions-section">
+            <div class="section-head">
+              <h3>Append-Only Sessions</h3>
+              <button class="mini-btn" id="newSessionBtn">+ New</button>
+            </div>
+            <div id="sessionList" class="session-list">
+              <div class="empty-mini">No saved trajectories yet.</div>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Center Stage: Controls + Stream + Composer -->
+        <div class="panel stage-center">
+          <div class="brain-bar">
+            <div class="control-group grow">
+              <label for="activeModelSelect">Active Ollama Brain</label>
+              <select id="activeModelSelect" class="select-input"></select>
+            </div>
+            <div class="control-group">
+              <label for="numCtxSelect">Context</label>
+              <select id="numCtxSelect" class="select-input compact">
+                <option value="8192">8K</option>
+                <option value="16384" selected>16K</option>
+                <option value="32768">32K</option>
+                <option value="65536">64K</option>
+              </select>
+            </div>
+            <div class="control-group">
+              <label for="tempInput">Temp <span id="tempVal" class="mono">0.6</span></label>
+              <input type="range" id="tempInput" min="0" max="1.2" step="0.1" value="0.6" />
+            </div>
+            <label class="toggle-chip" title="Stream reasoning / chain-of-thought traces">
+              <input type="checkbox" id="thinkToggle" checked />
+              <span>Think Trace</span>
+            </label>
+            <button class="mini-btn" id="toggleSysPromptBtn">System Prompt</button>
+          </div>
+
+          <div class="sys-prompt-drawer hidden" id="sysPromptDrawer">
+            <div class="drawer-head">
+              <span>Harness System Prompt (Injected at Turn 0)</span>
+              <button class="mini-btn" id="resetSysPromptBtn">Reset Default</button>
+            </div>
+            <textarea id="sysPromptInput" rows="3"></textarea>
+          </div>
+
+          <div class="chat-stream" id="chatStream">
+            <div class="hero-empty" id="heroEmpty">
+              <div class="hero-eyebrow">MODEL + HARNESS = AGENT</div>
+              <h1>Explore the Unknown — Locally.</h1>
+              <p>
+                Every prompt here runs through a transparent, inspectable DeepSeek-style agent harness connected directly to your local Ollama server (<code>127.0.0.1:11434</code>). Watch the reasoning stream, plugin tool calls, raw HTTP wire payloads, and append-only JSONL trajectory live on the right.
+              </p>
+              <div class="starter-grid">
+                <button class="starter-card" data-prompt="Inspect my active workspace directory and my installed local Ollama models using your harness tools, then summarize what I have ready.">
+                  <span class="starter-tag">TOOL LOOP</span>
+                  <strong>Inspect Workspace &amp; Ollama Brains</strong>
+                  <span>Triggers live <code>fs_list</code> + <code>ollama_inspect</code> plugins</span>
+                </button>
+                <button class="starter-card" data-prompt="Explain step-by-step how a reasoning model plus a modular harness loop turns a stateless LLM into an autonomous coding agent. Show your thinking process.">
+                  <span class="starter-tag">REASONING TRACE</span>
+                  <strong>Watch &lt;think&gt; Telemetry Live</strong>
+                  <span>Streams internal chain-of-thought alongside wire metrics</span>
+                </button>
+                <button class="starter-card" data-prompt="Use the claude_delegate plugin to ask Claude Code (backed by my local Ollama model) to write a clean 10-line Python script that checks Ollama health and lists local models.">
+                  <span class="starter-tag">CLAUDE × OLLAMA</span>
+                  <strong>Delegate to Claude Code Locally</strong>
+                  <span>DeepSeek Harness invokes Claude Code over Ollama's Anthropic bridge</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <form class="composer" id="chatForm">
+            <textarea id="promptInput" rows="2" placeholder="Send a goal to the DeepSeek Harness… (Enter to run, Shift+Enter for newline)"></textarea>
+            <div class="composer-actions">
+              <div class="composer-meta">
+                <span id="sessionBadge" class="mono muted">Session: new</span>
+                <span id="liveMetricsSummary" class="mono muted"></span>
+              </div>
+              <div class="composer-buttons">
+                <button type="button" class="btn btn-ghost hidden" id="stopRunBtn">Stop</button>
+                <button type="submit" class="btn btn-primary" id="sendPromptBtn">
+                  Run Harness <span class="kbd">↵</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Right Rail: Live X-Ray & How It Works -->
+        <aside class="panel rail-right">
+          <div class="panel-section">
+            <div class="section-head">
+              <h3>Live Harness X-Ray</h3>
+              <span class="badge badge-cyan" id="pipelineStateBadge">IDLE</span>
+            </div>
+            <div class="pipeline" id="pipelineViz">
+              <div class="pipe-node" data-stage="assemble">
+                <div class="pipe-index">01</div>
+                <div class="pipe-info">
+                  <strong>Harness Assembler</strong>
+                  <span>System prompt + active plugin schemas</span>
+                </div>
+              </div>
+              <div class="pipe-node" data-stage="brain">
+                <div class="pipe-index">02</div>
+                <div class="pipe-info">
+                  <strong>Local Ollama Brain</strong>
+                  <span>POST 127.0.0.1:11434/api/chat</span>
+                </div>
+              </div>
+              <div class="pipe-node" data-stage="tools">
+                <div class="pipe-index">03</div>
+                <div class="pipe-info">
+                  <strong>Plugin Execution</strong>
+                  <span>Filesystem / Shell / Claude Code</span>
+                </div>
+              </div>
+              <div class="pipe-node" data-stage="done">
+                <div class="pipe-index">04</div>
+                <div class="pipe-info">
+                  <strong>Append-Only Log</strong>
+                  <span>Saved to sessions/*.jsonl</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="xray-tabs">
+            <button class="xray-tab active" data-xray="wire">HTTP Wire</button>
+            <button class="xray-tab" data-xray="trace">JSONL Trace</button>
+          </div>
+
+          <div class="xray-body" id="xrayWirePanel">
+            <div class="wire-metrics" id="wireMetrics">
+              <div class="metric-box">
+                <span class="metric-label">SPEED</span>
+                <strong id="mTokSec">—</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">TOKENS</span>
+                <strong id="mTokens">—</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">LATENCY</span>
+                <strong id="mLatency">—</strong>
+              </div>
+              <div class="metric-box emerald">
+                <span class="metric-label">API COST</span>
+                <strong>$0.00</strong>
+              </div>
+            </div>
+            <div class="code-label">Last Request Sent to Local Ollama</div>
+            <pre class="code-pane" id="wireRequestPre">// Send a prompt to inspect the exact JSON payload sent to Ollama...</pre>
+          </div>
+
+          <div class="xray-body hidden" id="xrayTracePanel">
+            <div class="code-label">
+              <span>Append-Only Trajectory Events</span>
+              <button class="mini-btn" id="forkSessionBtn" title="Fork current session into a new branch">Fork</button>
+            </div>
+            <div id="traceLogList" class="trace-list">
+              <div class="empty-mini">Events appear here in real time.</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- VIEW 2: BRAIN PULLER (Local Ollama Model Manager)                -->
+    <!-- ================================================================ -->
+    <section class="view" id="view-brains">
+      <div class="page-grid two-col">
+        <div class="panel pad">
+          <div class="section-head lg">
+            <div>
+              <h2>Installed Local Ollama Brains</h2>
+              <p class="subtitle">Zero API fee. Click any model to load it into the Agent Lab or inspect its internal Modelfile &amp; template.</p>
+            </div>
+            <button class="btn btn-ghost" id="refreshBrainsBtn">Refresh List</button>
+          </div>
+          <div id="installedModelsGrid" class="models-grid"></div>
+
+          <div class="inspector-box hidden" id="modelShowBox">
+            <div class="section-head">
+              <h3 id="modelShowTitle">Model Internals</h3>
+              <button class="mini-btn" id="closeModelShowBtn">Close</button>
+            </div>
+            <pre class="code-pane tall" id="modelShowPre"></pre>
+          </div>
+        </div>
+
+        <div class="panel pad">
+          <div class="section-head lg">
+            <div>
+              <h2>Pull a DeepSeek Brain (Free via Ollama)</h2>
+              <p class="subtitle">Pull open-weight DeepSeek or coding models directly into your local Ollama daemon.</p>
+            </div>
+          </div>
+
+          <form class="pull-form" id="pullForm">
+            <input type="text" id="pullModelInput" class="mono-input" placeholder="e.g. deepseek-r1:8b or deepseek-coder-v2:16b" />
+            <button type="submit" class="btn btn-primary" id="pullBtn">Pull Model</button>
+          </form>
+
+          <div class="pull-progress hidden" id="pullProgressBox">
+            <div class="pull-status-row">
+              <span id="pullStatusLabel" class="mono">Starting pull…</span>
+              <span id="pullPercentLabel" class="mono">0%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="pullProgressBar"></div>
+            </div>
+            <pre class="code-pane short" id="pullLogPre"></pre>
+          </div>
+
+          <div class="catalog-head">Recommended DeepSeek &amp; Coding Models</div>
+          <div class="catalog-grid">
+            <div class="catalog-card">
+              <div class="cat-top">
+                <strong>deepseek-r1:8b</strong>
+                <span class="badge badge-cyan">~4.9 GB</span>
+              </div>
+              <p>Fast local DeepSeek-R1 distilled reasoning brain with full <code>&lt;think&gt;</code> trace.</p>
+              <button class="mini-btn pull-preset" data-model="deepseek-r1:8b">Pull deepseek-r1:8b</button>
+            </div>
+            <div class="catalog-card">
+              <div class="cat-top">
+                <strong>deepseek-r1:14b</strong>
+                <span class="badge badge-cyan">~9.0 GB</span>
+              </div>
+              <p>Stronger DeepSeek-R1 reasoning for architecture, debugging, and complex multi-step plans.</p>
+              <button class="mini-btn pull-preset" data-model="deepseek-r1:14b">Pull deepseek-r1:14b</button>
+            </div>
+            <div class="catalog-card">
+              <div class="cat-top">
+                <strong>deepseek-r1:1.5b</strong>
+                <span class="badge badge-emerald">~1.1 GB</span>
+              </div>
+              <p>Ultra-lightweight DeepSeek-R1 reasoning model that runs smoothly even on CPU.</p>
+              <button class="mini-btn pull-preset" data-model="deepseek-r1:1.5b">Pull deepseek-r1:1.5b</button>
+            </div>
+            <div class="catalog-card">
+              <div class="cat-top">
+                <strong>deepseek-coder-v2:16b</strong>
+                <span class="badge badge-amber">~8.9 GB</span>
+              </div>
+              <p>DeepSeek MoE coding specialist tuned for code generation, refactoring, and repository tasks.</p>
+              <button class="mini-btn pull-preset" data-model="deepseek-coder-v2:16b">Pull deepseek-coder-v2:16b</button>
+            </div>
+            <div class="catalog-card">
+              <div class="cat-top">
+                <strong>deepseek-v4.1-flash:cloud</strong>
+                <span class="badge badge-emerald">OLLAMA CLOUD</span>
+              </div>
+              <p>Frontier DeepSeek V4.1 Flash accessible through your Ollama daemon with huge context.</p>
+              <button class="mini-btn pull-preset" data-model="deepseek-v4.1-flash:cloud">Pull deepseek-v4.1-flash:cloud</button>
+            </div>
+            <div class="catalog-card">
+              <div class="cat-top">
+                <strong>qwen3-coder:latest</strong>
+                <span class="badge badge-cyan">TOOL CALLING</span>
+              </div>
+              <p>Purpose-built for Claude Code × Ollama tool-calling workflows and repo edits.</p>
+              <button class="mini-btn pull-preset" data-model="qwen3-coder:latest">Pull qwen3-coder:latest</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- VIEW 3: CLAUDE CODE × OLLAMA BRIDGE                              -->
+    <!-- ================================================================ -->
+    <section class="view" id="view-claude">
+      <div class="page-grid claude-layout">
+        <div class="panel pad">
+          <div class="section-head lg">
+            <div>
+              <h2>Claude Code × Local Ollama Bridge</h2>
+              <p class="subtitle">Route Anthropic's Claude Code CLI directly into Ollama's built-in <code>/v1/messages</code> Anthropic API endpoint — no Anthropic API billing required.</p>
+            </div>
+            <span class="badge badge-emerald" id="claudeDetectBadge">Checking CLI…</span>
+          </div>
+
+          <div class="bridge-diagram">
+            <div class="b-node">
+              <span class="b-tag">CLIENT</span>
+              <strong>Claude Code CLI</strong>
+              <code id="claudeBinShort">claude.exe</code>
+            </div>
+            <div class="b-arrow">
+              <span>ANTHROPIC_BASE_URL</span>
+              <div class="arrow-line">────────▶</div>
+              <code>127.0.0.1:11434/v1/messages</code>
+            </div>
+            <div class="b-node highlight">
+              <span class="b-tag">TRANSLATOR</span>
+              <strong>Local Ollama</strong>
+              <span>Anthropic Messages API</span>
+            </div>
+            <div class="b-arrow">
+              <span>INFERENCE</span>
+              <div class="arrow-line">────────▶</div>
+              <code id="bridgeTargetModel">deepseek-v4.1-flash:cloud</code>
+            </div>
+            <div class="b-node emerald">
+              <span class="b-tag">BRAIN</span>
+              <strong>Selected Model</strong>
+              <span>$0.00 Local / Ollama</span>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="control-group">
+              <label for="claudeModelSelect">Ollama Model for Claude Code</label>
+              <select id="claudeModelSelect" class="select-input"></select>
+            </div>
+            <div class="control-group">
+              <label for="claudePathInput">Claude Code Binary Path (Auto-Detected)</label>
+              <input type="text" id="claudePathInput" class="mono-input" placeholder="Path to claude.exe or claude.cmd" />
+            </div>
+          </div>
+
+          <div class="action-row">
+            <button class="btn btn-secondary" id="testAnthropicBtn">
+              ⚡ Test Ollama <code>/v1/messages</code> Bridge
+            </button>
+            <button class="btn btn-ghost" id="refreshSnippetsBtn">Update CLI &amp; DSH Configs</button>
+          </div>
+
+          <div class="probe-result hidden" id="anthropicProbeBox">
+            <div class="section-head">
+              <h3 id="probeStatusTitle">Anthropic Bridge Probe</h3>
+              <span class="mono muted" id="probeLatency"></span>
+            </div>
+            <div class="split-code">
+              <div>
+                <div class="code-label">Request Sent to Ollama (/v1/messages)</div>
+                <pre class="code-pane" id="probeReqPre"></pre>
+              </div>
+              <div>
+                <div class="code-label">Anthropic-Format Response from Ollama</div>
+                <pre class="code-pane" id="probeResPre"></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="claude-runner-box">
+            <div class="section-head">
+              <h3>Run Claude Code Live Inside This Lab</h3>
+              <span class="badge">stream-json</span>
+            </div>
+            <form id="claudeRunForm" class="claude-run-form">
+              <textarea id="claudePromptInput" rows="3" placeholder="Ask Claude Code to inspect files, write code, or explain something in your workspace using your local Ollama model…"></textarea>
+              <div class="action-row space-between">
+                <span class="hint">Injects <code>ANTHROPIC_BASE_URL=http://127.0.0.1:11434</code> + <code>ANTHROPIC_AUTH_TOKEN=ollama</code> automatically.</span>
+                <button type="submit" class="btn btn-primary" id="runClaudeBtn">Run Claude Code on Ollama</button>
+              </div>
+            </form>
+            <div class="claude-stream-output" id="claudeOutput">
+              <div class="empty-mini">Claude Code live events (system init, assistant messages, tool calls, token usage) will stream here.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel pad">
+          <div class="section-head lg">
+            <div>
+              <h2>Ready-to-Run Commands &amp; DSH Patch</h2>
+              <p class="subtitle">Use your selected Ollama brain in terminal Claude Code or your official DeepSeek Harness (<code>dsh</code>).</p>
+            </div>
+          </div>
+
+          <div class="snippet-card">
+            <div class="snippet-head">
+              <strong>1. Ollama Built-in Claude Launcher (Fastest)</strong>
+              <button class="mini-btn copy-btn" data-copy="snipOllamaClaude">Copy</button>
+            </div>
+            <pre class="code-pane short" id="snipOllamaClaude"></pre>
+          </div>
+
+          <div class="snippet-card">
+            <div class="snippet-head">
+              <strong>2. Manual PowerShell Env Bridge (Explicit)</strong>
+              <button class="mini-btn copy-btn" data-copy="snipClaudePs">Copy</button>
+            </div>
+            <pre class="code-pane short" id="snipClaudePs"></pre>
+          </div>
+
+          <div class="snippet-card">
+            <div class="snippet-head">
+              <strong>3. Launch Official DeepSeek Harness on Ollama</strong>
+              <button class="mini-btn copy-btn" data-copy="snipOllamaDsh">Copy</button>
+            </div>
+            <pre class="code-pane short" id="snipOllamaDsh"></pre>
+          </div>
+
+          <div class="snippet-card">
+            <div class="snippet-head">
+              <strong>4. Official DeepSeek Harness <code>cordis.patch.yml</code></strong>
+              <button class="mini-btn copy-btn" data-copy="snipDshYaml">Copy</button>
+            </div>
+            <pre class="code-pane" id="snipDshYaml"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- VIEW 4: GITHUB PLUGINS & SKILLS HUB                              -->
+    <!-- ================================================================ -->
+    <section class="view" id="view-github">
+      <div class="page-grid github-layout">
+        <!-- Left: Proven Ecosystems + Live GitHub Search -->
+        <div class="panel pad">
+          <div class="section-head lg">
+            <div>
+              <h2>GitHub Plugins &amp; Skills Hub</h2>
+              <p class="subtitle">Discover, inspect, and install proven plugins, MCP servers, and <code>SKILL.md</code> packages for <strong>Claude Code</strong> and <strong>DeepSeek Harness</strong> directly from GitHub.</p>
+            </div>
+            <button class="btn btn-ghost" id="refreshGithubLocalBtn">↻ Refresh</button>
+          </div>
+
+          <div class="catalog-head">Proven Official &amp; Community Repositories</div>
+          <div id="provenReposGrid" class="proven-grid"></div>
+
+          <div class="catalog-head" style="margin-top:18px;">Live GitHub Ecosystem Search (Sorted by Stars)</div>
+          <div class="filter-chips" id="ghPresetChips">
+            <button class="chip active" data-preset="all">All Ecosystems</button>
+            <button class="chip" data-preset="deepseek">DeepSeek Harness</button>
+            <button class="chip" data-preset="claude">Claude Code Plugins</button>
+            <button class="chip" data-preset="skills">Agent Skills (SKILL.md)</button>
+            <button class="chip" data-preset="mcp">MCP Servers</button>
+          </div>
+
+          <form class="pull-form" id="ghSearchForm">
+            <input type="text" id="ghSearchInput" class="mono-input" placeholder="Search GitHub (e.g. browser, database, testing, memory, deepseek)…" />
+            <button type="submit" class="btn btn-primary" id="ghSearchBtn">Search GitHub</button>
+          </form>
+
+          <div class="gh-token-row">
+            <input type="password" id="ghTokenInput" class="mono-input" placeholder="Optional: GitHub token (only needed if you hit unauthenticated 60 req/hr limit)" />
+          </div>
+
+          <div id="ghSearchResults" class="gh-results-list">
+            <div class="empty-mini">Click a preset or search GitHub to discover top-starred plugins and skills.</div>
+          </div>
+        </div>
+
+        <!-- Right: Live Repo Inspector + Locally Installed Manager -->
+        <div class="panel pad">
+          <div id="ghInspectorEmpty" class="inspector-placeholder">
+            <div class="hero-eyebrow">VERIFY BEFORE INSTALLING</div>
+            <h3>Inspect Any GitHub Plugin or Skill Repo</h3>
+            <p class="subtitle">Click <strong>Inspect</strong> on any Proven Repo or GitHub search result to view its stars, license, detected ecosystem (Claude Marketplace, <code>SKILL.md</code> files, MCP, or DeepSeek Harness), README, and 1-click install options.</p>
+          </div>
+
+          <div id="ghInspectorBox" class="hidden">
+            <div class="section-head">
+              <div>
+                <h2 id="ghInsTitle">owner/repo</h2>
+                <div id="ghInsMeta" class="mono muted" style="font-size:11.5px;margin-top:3px;"></div>
+              </div>
+              <a id="ghInsLink" href="#" target="_blank" rel="noopener" class="mini-btn" style="text-decoration:none;">Open on GitHub ↗</a>
+            </div>
+            <p id="ghInsDesc" class="subtitle" style="margin-bottom:10px;"></p>
+            <div id="ghInsBadges" class="badge-row"></div>
+
+            <div class="action-row" style="margin:12px 0;">
+              <button class="btn btn-primary" id="ghClonePluginBtn">Clone to Lab Plugins</button>
+              <button class="btn btn-ghost" id="ghCloneWsBtn">Clone to Workspace</button>
+              <button class="mini-btn copy-btn" data-copy="ghInsMktCmd">Copy Claude /plugin cmd</button>
+            </div>
+            <pre class="code-pane short" id="ghInsMktCmd" style="margin-bottom:12px;"></pre>
+
+            <div id="ghInsSkillsSection" class="hidden" style="margin-bottom:14px;">
+              <div class="section-head">
+                <h3>Installable Agent Skills (SKILL.md)</h3>
+                <label class="inline-check">
+                  <input type="checkbox" id="ghAlsoClaudeCheck" checked />
+                  <span>Also install to Claude Code (<code>~/.claude/skills</code>)</span>
+                </label>
+              </div>
+              <div id="ghInsSkillsList" class="skill-pick-list"></div>
+            </div>
+
+            <div id="ghInsMarketSection" class="hidden" style="margin-bottom:14px;">
+              <div class="section-head">
+                <h3 id="ghInsMarketTitle">Claude Code Marketplace Plugins</h3>
+                <span class="badge badge-emerald">marketplace.json</span>
+              </div>
+              <div id="ghInsMarketList" class="skill-pick-list"></div>
+            </div>
+
+            <details class="think-card" style="background:rgba(14,24,48,0.65);border-color:var(--border);">
+              <summary style="color:var(--text-1);">README.md Preview</summary>
+              <pre class="code-pane tall" id="ghInsReadme" style="border:0;border-radius:0;"></pre>
+            </details>
+          </div>
+
+          <div class="installed-divider">
+            <div class="section-head">
+              <h3>Installed Locally</h3>
+              <span class="badge badge-emerald" id="installedCountBadge">0 skills</span>
+            </div>
+
+            <div class="catalog-head" style="margin-top:6px;">DeepSeek Lab Active Skills (Toggle in Agent Lab)</div>
+            <div id="ghInstalledSkillsList" class="local-list"></div>
+
+            <div class="catalog-head">Cloned GitHub Plugins</div>
+            <div id="ghClonedPluginsList" class="local-list"></div>
+
+            <div class="catalog-head">Your Existing Claude Code Plugins (~/.claude/plugins)</div>
+            <div id="ghClaudeExistingList" class="local-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- VIEW 5: HOW IT WORKS (Interactive Architecture Blueprint)        -->
+    <!-- ================================================================ -->
+    <section class="view" id="view-blueprint">
+      <div class="blueprint-wrap">
+        <div class="panel pad">
+          <div class="hero-eyebrow">TRANSPARENT ARCHITECTURE</div>
+          <h2>How DeepSeek Harness + Local Ollama + Claude Code Work Together</h2>
+          <p class="subtitle wide">
+            An LLM by itself is a stateless next-token engine (the <strong>brain</strong>). A <strong>harness</strong> (like DeepSeek Harness <code>dsh</code> or this Lab) gives that brain a body — a loop, memory, tools, and traceable logs. And <strong>Ollama</strong> serves open-weight brains locally over both OpenAI and Anthropic protocols so you pay <strong>$0 extra</strong>.
+          </p>
+
+          <div class="arch-cards">
+            <div class="arch-card">
+              <div class="arch-num">01</div>
+              <h3>The Brain (Local Ollama)</h3>
+              <p>Ollama runs quantized weights (like <code>deepseek-r1:8b</code> or <code>qwen3.5</code>) on your GPU/CPU at <code>http://127.0.0.1:11434</code>. It exposes three APIs simultaneously:</p>
+              <ul>
+                <li><code>/api/chat</code> — Native Ollama chat + <code>thinking</code> + tools</li>
+                <li><code>/v1/chat/completions</code> — OpenAI-compatible (used by <code>dsh</code>)</li>
+                <li><code>/v1/messages</code> — Anthropic Messages API (used by <strong>Claude Code</strong>)</li>
+              </ul>
+            </div>
+
+            <div class="arch-card">
+              <div class="arch-num">02</div>
+              <h3>The Harness Loop ("Into the Unknown")</h3>
+              <p>Every time you submit a goal in the Agent Lab, the server runs a deterministic loop:</p>
+              <ol>
+                <li>Packs System Prompt + conversation history + enabled Plugin JSON schemas</li>
+                <li>Streams tokens from Ollama, separating <code>&lt;think&gt;</code> reasoning from final output</li>
+                <li>If the brain emits a <code>tool_calls</code> block, the harness executes the local plugin and feeds the tool result back to the brain</li>
+                <li>Appends every event to <code>sessions/&lt;id&gt;.jsonl</code> for full replay &amp; forking</li>
+              </ol>
+            </div>
+
+            <div class="arch-card">
+              <div class="arch-num">03</div>
+              <h3>Pulling Claude Code In</h3>
+              <p>Claude Code normally calls <code>https://api.anthropic.com/v1/messages</code>. By setting three environment variables:</p>
+              <pre class="code-pane short">ANTHROPIC_BASE_URL=http://127.0.0.1:11434
+ANTHROPIC_AUTH_TOKEN=ollama
+ANTHROPIC_API_KEY=""</pre>
+              <p>Claude Code sends its exact prompts and tool definitions to your local Ollama server instead. Ollama translates them into your chosen local/DeepSeek model and returns Anthropic-formatted SSE events back to Claude Code.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast-container" id="toastContainer"></div>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
