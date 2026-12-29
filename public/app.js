@@ -53,11 +53,11 @@ function renderMarkdown(md) {
   return text.replace(/\n/g, '<br>');
 }
 
-function formatBytes(bytes) {
-  if (!bytes || bytes <= 0) return 'Cloud / Remote';
+function formatBytes(bytes, modelObj) {
+  if (modelObj?.remote_host || !bytes || bytes < 10_000) return 'Ollama Cloud · Ready';
   const gb = bytes / 1e9;
-  if (gb >= 1) return `${gb.toFixed(1)} GB`;
-  return `${Math.round(bytes / 1e6)} MB`;
+  if (gb >= 1) return `${gb.toFixed(1)} GB local`;
+  return `${Math.max(1, Math.round(bytes / 1e6))} MB local`;
 }
 
 function toast(msg) {
@@ -111,62 +111,68 @@ async function streamSse(url, body, handlers, signal) {
 // Status & Discovery
 // ---------------------------------------------------------------------------
 async function loadStatus() {
-  const q = state.claudePath ? `?claudePath=${encodeURIComponent(state.claudePath)}` : '';
-  const data = await fetch(`/api/status${q}`).then((r) => r.json());
-  state.status = data;
-  state.models = data.ollama.models || [];
-  state.runningModels = data.ollama.running || [];
-  state.plugins = data.plugins || [];
+  try {
+    const q = state.claudePath ? `?claudePath=${encodeURIComponent(state.claudePath)}` : '';
+    const data = await fetch(`/api/status${q}`).then((r) => r.json());
+    state.status = data;
+    state.models = data.ollama.models || [];
+    state.runningModels = data.ollama.running || [];
+    state.plugins = data.plugins || [];
 
-  // Status pill
-  const led = $('ollamaLed');
-  if (data.ollama.online) {
-    led.className = 'status-led online';
-    $('ollamaStatusText').textContent = `Ollama v${data.ollama.version || '?'} · ${state.models.length} brains`;
-  } else {
-    led.className = 'status-led offline';
-    $('ollamaStatusText').textContent = 'Ollama Offline (11434)';
-  }
+    // Status pill
+    const led = $('ollamaLed');
+    if (data.ollama.online) {
+      led.className = 'status-led online';
+      $('ollamaStatusText').textContent = `Ollama v${data.ollama.version || '?'} · ${state.models.length} brains`;
+    } else {
+      led.className = 'status-led offline';
+      $('ollamaStatusText').textContent = 'Ollama Offline (11434)';
+    }
 
-  // Workspace default
-  if (!state.workspace) {
-    state.workspace = data.dsh.defaultWorkspace || '';
-    $('workspaceInput').value = state.workspace;
-  }
+    // Workspace default
+    if (!state.workspace) {
+      state.workspace = data.dsh.defaultWorkspace || '';
+      $('workspaceInput').value = state.workspace;
+    }
 
-  // Claude binary detection
-  if (data.claude.binary && !$('claudePathInput').value) {
-    state.claudePath = data.claude.binary;
-    $('claudePathInput').value = data.claude.binary;
-  }
-  const claudeBadge = $('claudeDetectBadge');
-  if (data.claude.installed) {
-    claudeBadge.textContent = 'Claude CLI Ready';
-    claudeBadge.className = 'badge badge-emerald';
-    $('claudeBinShort').textContent = data.claude.binary.split(/[\\/]/).pop();
-  } else {
-    claudeBadge.textContent = 'Claude CLI Not Found';
-    claudeBadge.className = 'badge badge-amber';
-    $('claudeBinShort').textContent = 'Set path below';
-  }
+    // Claude binary detection
+    if (data.claude.binary && !$('claudePathInput').value) {
+      state.claudePath = data.claude.binary;
+      $('claudePathInput').value = data.claude.binary;
+    }
+    const claudeBadge = $('claudeDetectBadge');
+    if (data.claude.installed) {
+      claudeBadge.textContent = 'Claude CLI Ready';
+      claudeBadge.className = 'badge badge-emerald';
+      $('claudeBinShort').textContent = data.claude.binary.split(/[\\/]/).pop();
+    } else {
+      claudeBadge.textContent = 'Claude CLI Not Found';
+      claudeBadge.className = 'badge badge-amber';
+      $('claudeBinShort').textContent = 'Set path below';
+    }
 
-  // Pick smart default model (prefer DeepSeek first, then any local model)
-  const preferred =
-    state.models.find((m) => /deepseek/i.test(m.name))?.name ||
-    state.models[0]?.name ||
-    '';
+    // Pick smart default model (prefer DeepSeek first, then any local model)
+    const preferred =
+      state.models.find((m) => /deepseek/i.test(m.name))?.name ||
+      state.models[0]?.name ||
+      '';
 
-  if (!state.activeModel || !state.models.some((m) => m.name === state.activeModel)) {
-    state.activeModel = preferred;
-  }
-  if (!state.claudeModel || !state.models.some((m) => m.name === state.claudeModel)) {
-    state.claudeModel = preferred;
-  }
+    if (!state.activeModel || !state.models.some((m) => m.name === state.activeModel)) {
+      state.activeModel = preferred;
+    }
+    if (!state.claudeModel || !state.models.some((m) => m.name === state.claudeModel)) {
+      state.claudeModel = preferred;
+    }
 
-  renderModelSelects();
-  renderPlugins();
-  renderInstalledModels();
-  await refreshSnippets();
+    renderModelSelects();
+    renderPlugins();
+    renderInstalledModels();
+    await refreshSnippets();
+  } catch (err) {
+    $('ollamaLed').className = 'status-led offline';
+    $('ollamaStatusText').textContent = 'Lab Server Offline — Run Start DeepSeek Lab.bat';
+    console.error('loadStatus error:', err);
+  }
 }
 
 function renderModelSelects() {
@@ -174,7 +180,7 @@ function renderModelSelects() {
     ? state.models
         .map((m) => {
           const tag = /deepseek/i.test(m.name) ? ' ★ DeepSeek' : '';
-          return `<option value="${escHtml(m.name)}">${escHtml(m.name)}${tag} (${formatBytes(m.size)})</option>`;
+          return `<option value="${escHtml(m.name)}">${escHtml(m.name)}${tag} (${formatBytes(m.size, m)})</option>`;
         })
         .join('')
     : '<option value="">No Ollama models installed — pull one in Brain Puller</option>';
@@ -554,7 +560,16 @@ async function runHarnessPrompt(promptText) {
     );
   } catch (err) {
     if (err.name !== 'AbortError') {
-      toast(`Harness error: ${err.message}`);
+      const msg = /failed to fetch/i.test(err.message)
+        ? 'Cannot reach the local DeepSeek Lab server (127.0.0.1:3085). Refresh the page, or double-click "Start DeepSeek Lab.bat" in your Desktop deepseek-lab folder.'
+        : `Harness error: ${err.message}`;
+      const bar = document.createElement('div');
+      bar.className = 'notice-bar';
+      bar.style.borderColor = 'var(--rose)';
+      bar.style.color = '#FDA4AF';
+      bar.textContent = msg;
+      assistantEl.appendChild(bar);
+      toast(msg);
     } else {
       toast('Generation stopped');
     }
@@ -587,7 +602,7 @@ function renderInstalledModels() {
             ${isRunning ? '<span class="badge badge-emerald">VRAM LIVE</span>' : isDeepSeek ? '<span class="badge badge-cyan">DEEPSEEK</span>' : ''}
           </div>
           <div class="model-meta">
-            <span>${formatBytes(m.size)}</span>
+            <span>${formatBytes(m.size, m)}</span>
             ${m.details?.parameter_size ? `<span>· ${escHtml(m.details.parameter_size)}</span>` : ''}
             ${m.details?.quantization_level ? `<span>· ${escHtml(m.details.quantization_level)}</span>` : ''}
           </div>
@@ -661,11 +676,15 @@ async function pullOllamaModel(modelName) {
       {
         pull_progress(chunk) {
           const status = chunk.status || 'working…';
-          $('pullStatusLabel').textContent = status;
           if (chunk.total && chunk.completed) {
             const pct = Math.min(100, Math.round((chunk.completed / chunk.total) * 100));
+            const doneGb = (chunk.completed / 1e9).toFixed(2);
+            const totGb = (chunk.total / 1e9).toFixed(2);
+            $('pullStatusLabel').textContent = `${status} (${doneGb} / ${totGb} GB)`;
             $('pullPercentLabel').textContent = `${pct}%`;
             $('pullProgressBar').style.width = `${pct}%`;
+          } else {
+            $('pullStatusLabel').textContent = status;
           }
           const line = chunk.digest ? `${status} (${chunk.digest.slice(0, 16)})` : status;
           const pre = $('pullLogPre');
@@ -675,7 +694,7 @@ async function pullOllamaModel(modelName) {
           }
         },
         pull_done() {
-          $('pullStatusLabel').textContent = `Pulled ${name} — ready locally!`;
+          $('pullStatusLabel').textContent = `✓ Pulled ${name} — ready locally!`;
           $('pullPercentLabel').textContent = '100%';
           $('pullProgressBar').style.width = '100%';
           toast(`Pulled ${name} into local Ollama`);
@@ -683,12 +702,18 @@ async function pullOllamaModel(modelName) {
         },
         error(e) {
           $('pullStatusLabel').textContent = `Error: ${e.message}`;
+          $('pullPercentLabel').textContent = 'FAILED';
           toast(`Pull failed: ${e.message}`);
         },
       }
     );
   } catch (err) {
-    toast(`Pull error: ${err.message}`);
+    const msg = /failed to fetch/i.test(err.message)
+      ? 'Connection to local Lab server dropped. Refresh the page (or run Start DeepSeek Lab.bat) and click Pull Model again — Ollama automatically resumes partial downloads!'
+      : err.message;
+    $('pullStatusLabel').textContent = `Error: ${msg}`;
+    $('pullPercentLabel').textContent = 'FAILED';
+    toast(`Pull error: ${msg}`);
   } finally {
     $('pullBtn').disabled = false;
   }

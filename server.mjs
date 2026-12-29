@@ -587,6 +587,10 @@ async function handleOllamaShow(req, res) {
 
 async function handleOllamaPull(req, res) {
   const send = startSse(res);
+  // Keep SSE connection alive during large multi-GB model pulls
+  const keepAlive = setInterval(() => {
+    if (!res.writableEnded) res.write(': keepalive\n\n');
+  }, 15000);
   try {
     const { model } = await readBody(req);
     if (!model) {
@@ -598,7 +602,7 @@ async function handleOllamaPull(req, res) {
     const upstream = await fetch(`${OLLAMA_BASE}/api/pull`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: model, stream: true }),
+      body: JSON.stringify({ model, name: model, stream: true }),
     });
 
     if (!upstream.ok || !upstream.body) {
@@ -623,6 +627,7 @@ async function handleOllamaPull(req, res) {
           send('pull_progress', chunk);
           if (chunk.error) {
             send('error', { message: chunk.error });
+            return res.end();
           }
         } catch {
           // ignore malformed line
@@ -633,7 +638,8 @@ async function handleOllamaPull(req, res) {
   } catch (err) {
     send('error', { message: err.message });
   } finally {
-    res.end();
+    clearInterval(keepAlive);
+    if (!res.writableEnded) res.end();
   }
 }
 
@@ -1658,6 +1664,10 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 500, { error: err.message });
   }
 });
+
+// Disable request timeout so multi-GB Ollama pulls & long reasoning runs never drop mid-stream
+server.requestTimeout = 0;
+server.keepAliveTimeout = 0;
 
 server.listen(PORT, HOST, () => {
   console.log(`\n  DEEPSEEK LAB // INTO THE UNKNOWN`);

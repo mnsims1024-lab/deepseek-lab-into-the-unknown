@@ -105,12 +105,18 @@ html, body {
   flex-shrink: 0;
 }
 
+.brand-text {
+  min-width: 0;
+  overflow: hidden;
+}
 .brand-title {
   font-family: var(--font-display);
   font-weight: 800;
   font-size: 15px;
   letter-spacing: 0.04em;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .brand-sep { color: var(--cyan); margin: 0 4px; }
 .brand-sub { color: #7DD3FC; font-weight: 600; }
@@ -118,6 +124,8 @@ html, body {
   font-size: 11px;
   color: var(--text-2);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .nav-tabs {
@@ -128,6 +136,7 @@ html, body {
   padding: 4px;
   border-radius: 10px;
   border: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .nav-tab {
@@ -1396,6 +1405,9 @@ textarea { font-family: var(--font-sans); resize: vertical; }
 ::-webkit-scrollbar-thumb { background: rgba(125, 211, 252, 0.2); border-radius: 999px; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(56, 189, 248, 0.4); }
 
+@media (max-width: 1280px) {
+  .brand-caption { display: none; }
+}
 @media (max-width: 1180px) {
   .lab-grid { grid-template-columns: 230px minmax(0, 1fr) 290px; }
   .arch-cards, .starter-grid { grid-template-columns: 1fr; }
