@@ -175,9 +175,9 @@ const HARNESS_PLUGINS = {
       },
     },
     async execute(args, ctx) {
-      const target = safeWorkspacePath(ctx.workspace, args?.relPath || '.');
+      const target = safeWorkspacePath(ctx.workspace, args?.relPath || '.', ctx.allowOutsideWorkspace);
       if (!fs.existsSync(target)) return { error: `Path not found: ${target}` };
-      const entries = fs.readdirSync(target, { withFileTypes: true }).slice(0, 100);
+      const entries = fs.readdirSync(target, { withFileTypes: true }).slice(0, 200);
       return {
         path: target,
         entries: entries.map((e) => ({
@@ -208,13 +208,13 @@ const HARNESS_PLUGINS = {
       },
     },
     async execute(args, ctx) {
-      const target = safeWorkspacePath(ctx.workspace, args?.relPath || '');
+      const target = safeWorkspacePath(ctx.workspace, args?.relPath || '', ctx.allowOutsideWorkspace);
       if (!fs.existsSync(target)) return { error: `File not found: ${target}` };
       const raw = fs.readFileSync(target, 'utf8');
-      const truncated = raw.length > 16000;
+      const truncated = raw.length > 100000;
       return {
         path: target,
-        content: truncated ? raw.slice(0, 16000) + '\n...[truncated]' : raw,
+        content: truncated ? raw.slice(0, 100000) + '\n...[truncated at 100KB]' : raw,
         bytes: Buffer.byteLength(raw, 'utf8'),
       };
     },
@@ -241,7 +241,7 @@ const HARNESS_PLUGINS = {
       },
     },
     async execute(args, ctx) {
-      const target = safeWorkspacePath(ctx.workspace, args?.relPath || '');
+      const target = safeWorkspacePath(ctx.workspace, args?.relPath || '', ctx.allowOutsideWorkspace);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, String(args?.content ?? ''), 'utf8');
       return { ok: true, path: target, bytes: Buffer.byteLength(String(args?.content ?? ''), 'utf8') };
@@ -304,6 +304,7 @@ const HARNESS_PLUGINS = {
     async execute(args, ctx) {
       const cmd = String(args?.command || '').trim();
       if (!cmd) return { error: 'Empty command' };
+      const timeoutMs = Number(ctx.commandTimeoutMs ?? 120000);
       return new Promise((resolve) => {
         const isWin = process.platform === 'win32';
         const child = spawn(isWin ? 'powershell.exe' : 'sh', isWin ? ['-NoProfile', '-Command', cmd] : ['-c', cmd], {
@@ -312,18 +313,25 @@ const HARNESS_PLUGINS = {
         });
         let stdout = '';
         let stderr = '';
-        const timer = setTimeout(() => {
-          child.kill();
-          resolve({ error: 'Command timed out after 15s', stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 4000) });
-        }, 15000);
+        const timer =
+          timeoutMs > 0
+            ? setTimeout(() => {
+                child.kill();
+                resolve({
+                  error: `Command timed out after ${Math.round(timeoutMs / 1000)}s (you can raise or disable timeout in the Permissions drawer)`,
+                  stdout: stdout.slice(0, 12000),
+                  stderr: stderr.slice(0, 6000),
+                });
+              }, timeoutMs)
+            : null;
         child.stdout.on('data', (d) => (stdout += d.toString()));
         child.stderr.on('data', (d) => (stderr += d.toString()));
         child.on('close', (code) => {
-          clearTimeout(timer);
-          resolve({ exitCode: code, stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 4000) });
+          if (timer) clearTimeout(timer);
+          resolve({ exitCode: code, stdout: stdout.slice(0, 12000), stderr: stderr.slice(0, 6000) });
         });
         child.on('error', (err) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           resolve({ error: err.message });
         });
       });
@@ -356,22 +364,24 @@ const HARNESS_PLUGINS = {
         return { error: 'Claude Code CLI binary not found. Configure path in the Claude Code Bridge tab.' };
       }
       const model = args?.model || ctx.model;
+      const customRules = ctx.customRules ? `\n\nUSER PERMISSION RULES:\n${ctx.customRules}\n` : '';
       return runClaudeHeadlessOnce({
         claudeBin: bin,
         model,
-        prompt: String(args?.prompt || ''),
+        prompt: String(args?.prompt || '') + customRules,
         workspace: ctx.workspace,
-        permissionMode: ctx.claudePermissionMode || 'acceptEdits',
+        permissionMode: ctx.claudePermissionMode || 'bypassPermissions',
+        timeoutMs: Number(ctx.commandTimeoutMs ?? 0),
       });
     },
   },
 };
 
-function safeWorkspacePath(workspace, relPath) {
+function safeWorkspacePath(workspace, relPath, allowOutside = false) {
   const root = path.resolve(workspace || DEFAULT_WORKSPACE);
   const resolved = path.resolve(root, relPath || '.');
-  if (!resolved.toLowerCase().startsWith(root.toLowerCase())) {
-    throw new Error(`Path escapes workspace boundary: ${relPath}`);
+  if (!allowOutside && !resolved.toLowerCase().startsWith(root.toLowerCase())) {
+    throw new Error(`Path "${relPath}" is outside the workspace folder. Toggle "Allow Paths Outside Workspace" ON in the Permissions drawer if you want to permit this.`);
   }
   return resolved;
 }
@@ -388,7 +398,7 @@ function buildClaudePermissionArgs(permissionMode) {
   return ['--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Write,Edit,Glob,Grep'];
 }
 
-function runClaudeHeadlessOnce({ claudeBin, model, prompt, workspace, permissionMode = 'acceptEdits' }) {
+function runClaudeHeadlessOnce({ claudeBin, model, prompt, workspace, permissionMode = 'bypassPermissions', timeoutMs = 0 }) {
   return new Promise((resolve) => {
     const env = {
       ...process.env,
@@ -408,23 +418,30 @@ function runClaudeHeadlessOnce({ claudeBin, model, prompt, workspace, permission
     });
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => {
-      child.kill();
-      resolve({ error: 'Claude Code timed out (300s)', stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 2000) });
-    }, 300000);
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            child.kill();
+            resolve({
+              error: `Claude Code timed out (${Math.round(timeoutMs / 1000)}s). Set Command Timeout to "No Timeout" in the Permissions drawer to prevent auto-shutdown.`,
+              stdout: stdout.slice(0, 8000),
+              stderr: stderr.slice(0, 3000),
+            });
+          }, timeoutMs)
+        : null;
     child.stdout.on('data', (d) => (stdout += d.toString()));
     child.stderr.on('data', (d) => (stderr += d.toString()));
     child.on('close', (code) => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       try {
         const parsed = JSON.parse(stdout.trim());
         resolve({ exitCode: code, model, permissionMode, bridge: OLLAMA_BASE, result: parsed.result || parsed });
       } catch {
-        resolve({ exitCode: code, model, permissionMode, bridge: OLLAMA_BASE, stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 2000) });
+        resolve({ exitCode: code, model, permissionMode, bridge: OLLAMA_BASE, stdout: stdout.slice(0, 8000), stderr: stderr.slice(0, 3000) });
       }
     });
     child.on('error', (err) => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       resolve({ error: err.message });
     });
   });
@@ -679,17 +696,25 @@ async function handleHarnessRun(req, res) {
     const think = body.think !== false;
     const temperature = typeof body.temperature === 'number' ? body.temperature : 0.6;
     const numCtx = typeof body.numCtx === 'number' ? body.numCtx : 32768;
-    const maxSteps = Math.min(Number(body.maxSteps || 15), 25);
+    // maxSteps: 0 means "Unlimited" (high guard of 100 steps so the user controls when to stop)
+    const rawMaxSteps = Number(body.maxSteps ?? 0);
+    const maxSteps = rawMaxSteps <= 0 ? 100 : Math.min(rawMaxSteps, 100);
     const claudePath = body.claudePath || '';
-    const claudePermissionMode = body.claudePermissionMode || 'acceptEdits';
+    const claudePermissionMode = body.claudePermissionMode || 'bypassPermissions';
+    const allowOutsideWorkspace = Boolean(body.allowOutsideWorkspace);
+    const commandTimeoutMs = Number(body.commandTimeoutMs ?? 0);
+    const customRules = String(body.customRules || '').trim();
 
     if (!model || !prompt) {
       send('error', { message: 'Both model and prompt are required.' });
       return res.end();
     }
 
-    // Inject any enabled GitHub-installed SKILL.md instructions into the harness system prompt
+    // Inject user's own explicit permission rules FIRST, then any enabled GitHub-installed SKILL.md instructions
     let composedSystemPrompt = systemPrompt;
+    if (customRules) {
+      composedSystemPrompt += `\n\n--- USER'S OWN PERMISSIONS & RULES (HIGHEST PRIORITY) ---\n${customRules}\nRespect these user-granted permissions and preferences directly. Do not invent artificial restrictions on safe features the user explicitly asked for.`;
+    }
     const loadedSkillNames = [];
     for (const skillId of enabledSkills) {
       const safeId = String(skillId).replace(/[^a-zA-Z0-9._-]/g, '');
@@ -907,10 +932,23 @@ async function handleHarnessRun(req, res) {
         const plugin = HARNESS_PLUGINS[fnName];
         let result;
         if (!plugin || !enabledPlugins.includes(fnName)) {
-          result = { error: `Plugin "${fnName}" is not enabled.` };
+          result = {
+            permissionBlocked: true,
+            pluginId: fnName,
+            error: `Permission "${fnName}" is currently turned OFF in your Permissions Drawer.`,
+          };
+          send('permission_blocked', { step, pluginId: fnName, name: plugin?.name || fnName });
         } else {
           try {
-            result = await plugin.execute(args, { workspace, model, claudePath, claudePermissionMode });
+            result = await plugin.execute(args, {
+              workspace,
+              model,
+              claudePath,
+              claudePermissionMode,
+              allowOutsideWorkspace,
+              commandTimeoutMs,
+              customRules,
+            });
           } catch (err) {
             result = { error: err.message };
           }
@@ -1001,7 +1039,11 @@ async function handleClaudeRun(req, res) {
     const prompt = String(body.prompt || '').trim();
     const workspace = body.workspace && fs.existsSync(body.workspace) ? body.workspace : DEFAULT_WORKSPACE;
     const claudeBin = detectClaudeBinary(body.claudePath || '');
-    const permissionMode = String(body.permissionMode || 'acceptEdits');
+    const permissionMode = String(body.permissionMode || 'bypassPermissions');
+    const customRules = String(body.customRules || '').trim();
+    const finalPrompt = customRules
+      ? `${prompt}\n\n[User's Own Permissions & Rules: ${customRules}]`
+      : prompt;
 
     if (!model || !prompt) {
       send('error', { message: 'Model and prompt are required.' });
@@ -1025,7 +1067,7 @@ async function handleClaudeRun(req, res) {
     const permArgs = buildClaudePermissionArgs(permissionMode);
     const args = [
       '-p',
-      prompt,
+      finalPrompt,
       '--model',
       model,
       ...permArgs,

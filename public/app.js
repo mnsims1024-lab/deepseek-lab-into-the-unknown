@@ -1,6 +1,11 @@
 const DEFAULT_SYSTEM_PROMPT =
   'You are DeepSeek Lab ("Into the Unknown"), a transparent local AI research & engineering harness running on Ollama. Reason carefully, use enabled workspace plugins when helpful, and explain clearly how everything works.';
 
+const DEFAULT_CUSTOM_RULES =
+  'You have my full permission to build complete, practical features inside my workspace (including custom timers, Web Audio sounds, local scripts, and interactive UI) without adding unnecessary restrictions. Only avoid destructive actions outside my workspace.';
+
+const PERMS_STORAGE_KEY = 'deepseek_lab_permissions_v1';
+
 const state = {
   status: null,
   models: [],
@@ -16,6 +21,10 @@ const state = {
   claudeModel: '',
   claudePath: '',
   claudePermissionMode: 'bypassPermissions',
+  allowOutsideWorkspace: false,
+  maxSteps: 0, // 0 = Unlimited (no auto step shutdown)
+  commandTimeoutMs: 0, // 0 = No auto timeout shutdown
+  customRules: DEFAULT_CUSTOM_RULES,
   workspace: '',
   sessionId: null,
   messages: [], // { role: 'user'|'assistant', content }
@@ -221,8 +230,137 @@ function renderPlugins() {
       if (e.target.checked) state.enabledPlugins.add(id);
       else state.enabledPlugins.delete(id);
       renderPlugins();
+      syncPermsDrawerFromState();
+      savePermissions();
     });
   });
+}
+
+// ---------------------------------------------------------------------------
+// Slide-Out Permissions Drawer (User-Controlled Switches & No-Shutdowns)
+// ---------------------------------------------------------------------------
+function loadSavedPermissions() {
+  try {
+    const raw = localStorage.getItem(PERMS_STORAGE_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw);
+    if (Array.isArray(saved.enabledPlugins)) {
+      state.enabledPlugins = new Set(saved.enabledPlugins);
+    }
+    if (typeof saved.allowOutsideWorkspace === 'boolean') {
+      state.allowOutsideWorkspace = saved.allowOutsideWorkspace;
+    }
+    if (typeof saved.maxSteps === 'number') state.maxSteps = saved.maxSteps;
+    if (typeof saved.commandTimeoutMs === 'number') state.commandTimeoutMs = saved.commandTimeoutMs;
+    if (saved.claudePermissionMode) state.claudePermissionMode = saved.claudePermissionMode;
+    if (typeof saved.customRules === 'string') state.customRules = saved.customRules;
+  } catch {
+    // ignore malformed localStorage
+  }
+}
+
+function savePermissions() {
+  try {
+    localStorage.setItem(
+      PERMS_STORAGE_KEY,
+      JSON.stringify({
+        enabledPlugins: [...state.enabledPlugins],
+        allowOutsideWorkspace: state.allowOutsideWorkspace,
+        maxSteps: state.maxSteps,
+        commandTimeoutMs: state.commandTimeoutMs,
+        claudePermissionMode: state.claudePermissionMode,
+        customRules: state.customRules,
+      })
+    );
+    const note = $('permsSavedNote');
+    if (note) note.textContent = `Saved ${new Date().toLocaleTimeString()}`;
+  } catch {
+    // ignore
+  }
+  updatePermsSummaryBadge();
+}
+
+function updatePermsSummaryBadge() {
+  const badge = $('permsSummaryBadge');
+  if (!badge) return;
+  const count = state.enabledPlugins.size;
+  const total = state.plugins.length || 6;
+  const noStop = state.maxSteps === 0 && state.commandTimeoutMs === 0 ? ' · ∞' : '';
+  badge.textContent = `${count}/${total}${noStop}`;
+}
+
+function syncPermsDrawerFromState() {
+  if (!$('permRead')) return;
+  $('permRead').checked = state.enabledPlugins.has('fs_list') || state.enabledPlugins.has('fs_read');
+  $('permWrite').checked = state.enabledPlugins.has('fs_write');
+  $('permShell').checked = state.enabledPlugins.has('shell_exec');
+  $('permOllama').checked = state.enabledPlugins.has('ollama_inspect');
+  $('permClaude').checked = state.enabledPlugins.has('claude_delegate');
+  $('permOutside').checked = state.allowOutsideWorkspace;
+  $('permMaxStepsSelect').value = String(state.maxSteps);
+  $('permTimeoutSelect').value = String(state.commandTimeoutMs);
+  $('permClaudeModeSelect').value = state.claudePermissionMode;
+  if ($('claudePermSelect')) $('claudePermSelect').value = state.claudePermissionMode;
+  $('permCustomRules').value = state.customRules;
+  updatePermsSummaryBadge();
+}
+
+function applyPermsFromDrawer() {
+  const setP = (id, on) => (on ? state.enabledPlugins.add(id) : state.enabledPlugins.delete(id));
+  const readOn = $('permRead').checked;
+  setP('fs_list', readOn);
+  setP('fs_read', readOn);
+  setP('fs_write', $('permWrite').checked);
+  setP('shell_exec', $('permShell').checked);
+  setP('ollama_inspect', $('permOllama').checked);
+  setP('claude_delegate', $('permClaude').checked);
+  state.allowOutsideWorkspace = $('permOutside').checked;
+  state.maxSteps = parseInt($('permMaxStepsSelect').value, 10) || 0;
+  state.commandTimeoutMs = parseInt($('permTimeoutSelect').value, 10) || 0;
+  state.claudePermissionMode = $('permClaudeModeSelect').value;
+  if ($('claudePermSelect')) $('claudePermSelect').value = state.claudePermissionMode;
+  state.customRules = $('permCustomRules').value;
+  renderPlugins();
+  savePermissions();
+}
+
+function applyPermPreset(preset) {
+  if (preset === 'safe') {
+    state.enabledPlugins = new Set(['fs_list', 'fs_read', 'ollama_inspect']);
+    state.allowOutsideWorkspace = false;
+    state.claudePermissionMode = 'plan';
+    state.maxSteps = 15;
+    state.commandTimeoutMs = 120000;
+    toast('Preset: Safe Read-Only (no file writes or shell)');
+  } else if (preset === 'builder') {
+    state.enabledPlugins = new Set(['fs_list', 'fs_read', 'fs_write', 'shell_exec', 'ollama_inspect', 'claude_delegate']);
+    state.allowOutsideWorkspace = false;
+    state.claudePermissionMode = 'acceptEdits';
+    state.maxSteps = 30;
+    state.commandTimeoutMs = 300000;
+    toast('Preset: Workspace Builder (edits & tests inside workspace)');
+  } else if (preset === 'full') {
+    state.enabledPlugins = new Set(['fs_list', 'fs_read', 'fs_write', 'shell_exec', 'ollama_inspect', 'claude_delegate']);
+    state.allowOutsideWorkspace = false;
+    state.claudePermissionMode = 'bypassPermissions';
+    state.maxSteps = 0;
+    state.commandTimeoutMs = 0;
+    toast('Preset: Full Autonomy — No Auto-Shutdowns');
+  }
+  syncPermsDrawerFromState();
+  renderPlugins();
+  savePermissions();
+}
+
+function openPermsDrawer() {
+  syncPermsDrawerFromState();
+  $('permsBackdrop').classList.remove('hidden');
+  $('permsDrawer').classList.remove('hidden');
+}
+
+function closePermsDrawer() {
+  $('permsBackdrop').classList.add('hidden');
+  $('permsDrawer').classList.add('hidden');
 }
 
 // ---------------------------------------------------------------------------
@@ -489,6 +627,10 @@ async function runHarnessPrompt(promptText) {
         think: $('thinkToggle').checked,
         temperature: parseFloat($('tempInput').value),
         numCtx: parseInt($('numCtxSelect').value, 10),
+        maxSteps: state.maxSteps,
+        commandTimeoutMs: state.commandTimeoutMs,
+        allowOutsideWorkspace: state.allowOutsideWorkspace,
+        customRules: state.customRules,
         claudePath: state.claudePath,
         claudePermissionMode: state.claudePermissionMode,
       },
@@ -541,6 +683,25 @@ async function runHarnessPrompt(promptText) {
         tool_result(d) {
           updateLastToolCard(assistantEl, d.name, d.result);
           pushTrace('tool_result', `${d.name} → ${JSON.stringify(d.result).slice(0, 90)}`);
+        },
+        permission_blocked(d) {
+          const banner = document.createElement('div');
+          banner.className = 'perm-blocked-banner';
+          banner.innerHTML = `
+            <span>🔒 <strong>${escHtml(d.pluginId)}</strong> is turned OFF in your Permissions Drawer.</span>
+            <button type="button" class="mini-btn enable-blocked-btn">Enable ${escHtml(d.pluginId)}</button>
+          `;
+          banner.querySelector('.enable-blocked-btn').addEventListener('click', (e) => {
+            state.enabledPlugins.add(d.pluginId);
+            renderPlugins();
+            syncPermsDrawerFromState();
+            savePermissions();
+            e.target.textContent = '✓ Enabled';
+            e.target.disabled = true;
+            toast(`Enabled ${d.pluginId} — send "continue" or re-run to use it!`);
+          });
+          assistantEl.insertBefore(banner, contentEl);
+          scrollChat();
         },
         turn_metrics(m) {
           $('mTokSec').textContent = `${m.tokPerSec} t/s`;
@@ -831,6 +992,7 @@ async function runClaudeLive(prompt) {
         workspace: $('workspaceInput').value.trim(),
         claudePath: $('claudePathInput').value.trim(),
         permissionMode: state.claudePermissionMode,
+        customRules: state.customRules,
       },
       {
         claude_start(d) {
@@ -1300,7 +1462,23 @@ function init() {
 
   $('claudePermSelect').addEventListener('change', (e) => {
     state.claudePermissionMode = e.target.value;
+    syncPermsDrawerFromState();
+    savePermissions();
     toast(`Claude Code permission mode: ${state.claudePermissionMode}`);
+  });
+
+  $('openPermsDrawerBtn').addEventListener('click', openPermsDrawer);
+  $('closePermsDrawerBtn').addEventListener('click', closePermsDrawer);
+  $('donePermsDrawerBtn').addEventListener('click', closePermsDrawer);
+  $('permsBackdrop').addEventListener('click', closePermsDrawer);
+
+  ['permRead', 'permWrite', 'permShell', 'permOllama', 'permClaude', 'permOutside', 'permMaxStepsSelect', 'permTimeoutSelect', 'permClaudeModeSelect', 'permCustomRules'].forEach((id) => {
+    $(id).addEventListener('change', applyPermsFromDrawer);
+  });
+  $('permCustomRules').addEventListener('input', applyPermsFromDrawer);
+
+  document.querySelectorAll('.perm-preset-btn').forEach((btn) => {
+    btn.addEventListener('click', () => applyPermPreset(btn.dataset.permPreset));
   });
 
   $('stopClaudeBtn').addEventListener('click', () => {
@@ -1410,6 +1588,8 @@ function init() {
     });
   });
 
+  loadSavedPermissions();
+  syncPermsDrawerFromState();
   bindStarterCards();
   loadStatus();
   loadSessions();

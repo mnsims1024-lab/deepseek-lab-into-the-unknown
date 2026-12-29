@@ -57,6 +57,10 @@
     </nav>
 
     <div class="telemetry-pills">
+      <button class="pill pill-perm" id="openPermsDrawerBtn" title="Control every AI permission, rule, and no-shutdown limit">
+        <span>🎛 Permissions</span>
+        <span class="badge badge-cyan" id="permsSummaryBadge">All ON</span>
+      </button>
       <div class="pill" id="ollamaStatusPill" title="Local Ollama daemon connection">
         <span class="status-led" id="ollamaLed"></span>
         <span id="ollamaStatusText">Connecting Ollama…</span>
@@ -689,6 +693,117 @@ ANTHROPIC_API_KEY=""</pre>
   </main>
 
   <div class="toast-container" id="toastContainer"></div>
+
+  <!-- Slide-out Permissions & No-Shutdown Control Drawer -->
+  <div class="drawer-backdrop hidden" id="permsBackdrop"></div>
+  <aside class="perms-drawer hidden" id="permsDrawer" aria-label="AI Permissions and Rules">
+    <div class="perms-header">
+      <div>
+        <div class="hero-eyebrow" style="margin-bottom:2px;">YOU ARE IN CONTROL</div>
+        <h2>Permissions &amp; Rules Drawer</h2>
+      </div>
+      <button class="icon-btn" id="closePermsDrawerBtn" title="Close">✕</button>
+    </div>
+
+    <div class="perms-body">
+      <p class="subtitle" style="margin:0 0 12px;">
+        Turn capabilities ON or OFF anytime. Everything saves automatically and applies to both <strong>DeepSeek Harness</strong> and <strong>Claude Code</strong> — no surprise shutdowns.
+      </p>
+
+      <div class="catalog-head" style="margin-top:4px;">1-Click Safety Presets</div>
+      <div class="preset-row">
+        <button class="mini-btn perm-preset-btn" data-perm-preset="safe">🔒 Safe Read-Only</button>
+        <button class="mini-btn perm-preset-btn" data-perm-preset="builder">🛠 Workspace Builder</button>
+        <button class="mini-btn perm-preset-btn" data-perm-preset="full">⚡ Full Autonomy (No Shutdowns)</button>
+      </div>
+
+      <div class="catalog-head">Capability Switches</div>
+      <div class="perm-switches">
+        <label class="perm-switch">
+          <div>
+            <strong>Read &amp; List Workspace Files</strong>
+            <span>Lets the AI view folders and read code (`fs_list`, `fs_read`)</span>
+          </div>
+          <input type="checkbox" id="permRead" checked />
+        </label>
+        <label class="perm-switch">
+          <div>
+            <strong>Create &amp; Edit Workspace Files</strong>
+            <span>Lets the AI create and update project files (`fs_write`)</span>
+          </div>
+          <input type="checkbox" id="permWrite" checked />
+        </label>
+        <label class="perm-switch">
+          <div>
+            <strong>Run Shell, Build &amp; Test Commands</strong>
+            <span>Lets the AI run node, python, syntax checks (`shell_exec`)</span>
+          </div>
+          <input type="checkbox" id="permShell" checked />
+        </label>
+        <label class="perm-switch">
+          <div>
+            <strong>Inspect Local Ollama Models</strong>
+            <span>Lets the AI check installed &amp; loaded brains (`ollama_inspect`)</span>
+          </div>
+          <input type="checkbox" id="permOllama" checked />
+        </label>
+        <label class="perm-switch">
+          <div>
+            <strong>Delegate Tasks to Claude Code</strong>
+            <span>Lets DeepSeek invoke Claude Code over local Ollama (`claude_delegate`)</span>
+          </div>
+          <input type="checkbox" id="permClaude" checked />
+        </label>
+        <label class="perm-switch">
+          <div>
+            <strong>Allow Paths Outside Workspace</strong>
+            <span>Keep OFF to lock file edits strictly inside your workspace folder</span>
+          </div>
+          <input type="checkbox" id="permOutside" />
+        </label>
+      </div>
+
+      <div class="catalog-head">Stop Auto-Shutdowns &amp; Limits</div>
+      <div class="perm-limits-grid">
+        <div class="control-group">
+          <label for="permMaxStepsSelect">Agent Loop Step Limit</label>
+          <select id="permMaxStepsSelect" class="select-input">
+            <option value="0" selected>Unlimited (No Step Shutdown)</option>
+            <option value="15">15 steps</option>
+            <option value="30">30 steps</option>
+            <option value="50">50 steps</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <label for="permTimeoutSelect">Command / Delegate Timeout</label>
+          <select id="permTimeoutSelect" class="select-input">
+            <option value="0" selected>No Timeout (Never Auto-Kill)</option>
+            <option value="120000">2 minutes</option>
+            <option value="300000">5 minutes</option>
+            <option value="600000">10 minutes</option>
+          </select>
+        </div>
+        <div class="control-group" style="grid-column:1 / -1;">
+          <label for="permClaudeModeSelect">Claude Code Headless Permission Mode</label>
+          <select id="permClaudeModeSelect" class="select-input">
+            <option value="bypassPermissions" selected>Full Autonomy (File Edits + Shell/Tests — No Blocks)</option>
+            <option value="acceptEdits">Accept File Edits Only (Read/Write/Edit, no shell)</option>
+            <option value="plan">Plan / Read-Only (No writes or shell)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="catalog-head">My Own Rules for the AI (Injected First)</div>
+      <textarea id="permCustomRules" rows="4" placeholder="Write your own plain-English permissions &amp; rules here (e.g. 'Allow custom timers, Web Audio sounds, and full UI features. Do not restrict safe app features. Always ask before deleting files.')"></textarea>
+      <p class="hint">Sent directly to both DeepSeek Harness and Claude Code on every run so your preferences take priority.</p>
+    </div>
+
+    <div class="perms-footer">
+      <span class="mono muted" id="permsSavedNote">Saved automatically</span>
+      <button class="btn btn-primary" id="donePermsDrawerBtn">Done</button>
+    </div>
+  </aside>
+
   <script src="/app.js" type="module"></script>
 </body>
 </html>
