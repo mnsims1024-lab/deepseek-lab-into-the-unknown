@@ -361,6 +361,7 @@ const HARNESS_PLUGINS = {
         model,
         prompt: String(args?.prompt || ''),
         workspace: ctx.workspace,
+        permissionMode: ctx.claudePermissionMode || 'acceptEdits',
       });
     },
   },
@@ -375,7 +376,19 @@ function safeWorkspacePath(workspace, relPath) {
   return resolved;
 }
 
-function runClaudeHeadlessOnce({ claudeBin, model, prompt, workspace }) {
+function buildClaudePermissionArgs(permissionMode) {
+  const mode = String(permissionMode || 'acceptEdits');
+  if (mode === 'bypassPermissions') {
+    return ['--permission-mode', 'bypassPermissions', '--dangerously-skip-permissions'];
+  }
+  if (mode === 'plan') {
+    return ['--permission-mode', 'plan'];
+  }
+  // Default: acceptEdits (allows workspace file read/write/edit without blocking in headless -p mode)
+  return ['--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Write,Edit,Glob,Grep'];
+}
+
+function runClaudeHeadlessOnce({ claudeBin, model, prompt, workspace, permissionMode = 'acceptEdits' }) {
   return new Promise((resolve) => {
     const env = {
       ...process.env,
@@ -385,7 +398,8 @@ function runClaudeHeadlessOnce({ claudeBin, model, prompt, workspace }) {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     };
     const isCmd = claudeBin.toLowerCase().endsWith('.cmd') || claudeBin.toLowerCase().endsWith('.bat');
-    const args = ['-p', prompt, '--model', model, '--output-format', 'json'];
+    const permArgs = buildClaudePermissionArgs(permissionMode);
+    const args = ['-p', prompt, '--model', model, ...permArgs, '--output-format', 'json'];
     const child = spawn(claudeBin, args, {
       cwd: workspace,
       env,
@@ -396,17 +410,17 @@ function runClaudeHeadlessOnce({ claudeBin, model, prompt, workspace }) {
     let stderr = '';
     const timer = setTimeout(() => {
       child.kill();
-      resolve({ error: 'Claude Code timed out (90s)', stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 2000) });
-    }, 90000);
+      resolve({ error: 'Claude Code timed out (300s)', stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 2000) });
+    }, 300000);
     child.stdout.on('data', (d) => (stdout += d.toString()));
     child.stderr.on('data', (d) => (stderr += d.toString()));
     child.on('close', (code) => {
       clearTimeout(timer);
       try {
         const parsed = JSON.parse(stdout.trim());
-        resolve({ exitCode: code, model, bridge: OLLAMA_BASE, result: parsed.result || parsed });
+        resolve({ exitCode: code, model, permissionMode, bridge: OLLAMA_BASE, result: parsed.result || parsed });
       } catch {
-        resolve({ exitCode: code, model, bridge: OLLAMA_BASE, stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 2000) });
+        resolve({ exitCode: code, model, permissionMode, bridge: OLLAMA_BASE, stdout: stdout.slice(0, 6000), stderr: stderr.slice(0, 2000) });
       }
     });
     child.on('error', (err) => {
@@ -645,6 +659,9 @@ async function handleOllamaPull(req, res) {
 
 async function handleHarnessRun(req, res) {
   const send = startSse(res);
+  const keepAlive = setInterval(() => {
+    if (!res.writableEnded) res.write(': keepalive\n\n');
+  }, 15000);
   try {
     const body = await readBody(req);
     const sessionId = body.sessionId || `lab-${crypto.randomBytes(4).toString('hex')}`;
@@ -652,16 +669,19 @@ async function handleHarnessRun(req, res) {
     const prompt = String(body.prompt || '').trim();
     const systemPrompt = String(
       body.systemPrompt ||
-        'You are DeepSeek Harness ("Into the Unknown"), a transparent local AI research & engineering agent running on Ollama. Think clearly, use enabled workspace tools when helpful, and explain your findings concisely.'
+        'You are DeepSeek Harness ("Into the Unknown"), a transparent local AI research & engineering agent running on Ollama. Think clearly, use enabled workspace tools (including fs_write and shell_exec when enabled) to build and verify projects directly, and explain your findings concisely.'
     );
-    const enabledPlugins = Array.isArray(body.enabledPlugins) ? body.enabledPlugins : ['fs_list', 'fs_read', 'ollama_inspect'];
+    const enabledPlugins = Array.isArray(body.enabledPlugins)
+      ? body.enabledPlugins
+      : ['fs_list', 'fs_read', 'fs_write', 'shell_exec', 'ollama_inspect', 'claude_delegate'];
     const enabledSkills = Array.isArray(body.enabledSkills) ? body.enabledSkills : [];
     const workspace = body.workspace && fs.existsSync(body.workspace) ? body.workspace : DEFAULT_WORKSPACE;
     const think = body.think !== false;
     const temperature = typeof body.temperature === 'number' ? body.temperature : 0.6;
-    const numCtx = typeof body.numCtx === 'number' ? body.numCtx : 16384;
-    const maxSteps = Math.min(Number(body.maxSteps || 5), 8);
+    const numCtx = typeof body.numCtx === 'number' ? body.numCtx : 32768;
+    const maxSteps = Math.min(Number(body.maxSteps || 15), 25);
     const claudePath = body.claudePath || '';
+    const claudePermissionMode = body.claudePermissionMode || 'acceptEdits';
 
     if (!model || !prompt) {
       send('error', { message: 'Both model and prompt are required.' });
@@ -890,7 +910,7 @@ async function handleHarnessRun(req, res) {
           result = { error: `Plugin "${fnName}" is not enabled.` };
         } else {
           try {
-            result = await plugin.execute(args, { workspace, model, claudePath });
+            result = await plugin.execute(args, { workspace, model, claudePath, claudePermissionMode });
           } catch (err) {
             result = { error: err.message };
           }
@@ -911,7 +931,8 @@ async function handleHarnessRun(req, res) {
   } catch (err) {
     send('error', { message: err.message });
   } finally {
-    res.end();
+    clearInterval(keepAlive);
+    if (!res.writableEnded) res.end();
   }
 }
 
@@ -971,12 +992,16 @@ async function handleClaudeTestAnthropic(req, res) {
 
 async function handleClaudeRun(req, res) {
   const send = startSse(res);
+  const keepAlive = setInterval(() => {
+    if (!res.writableEnded) res.write(': keepalive\n\n');
+  }, 15000);
   try {
     const body = await readBody(req);
     const model = String(body.model || '').trim();
     const prompt = String(body.prompt || '').trim();
     const workspace = body.workspace && fs.existsSync(body.workspace) ? body.workspace : DEFAULT_WORKSPACE;
     const claudeBin = detectClaudeBinary(body.claudePath || '');
+    const permissionMode = String(body.permissionMode || 'acceptEdits');
 
     if (!model || !prompt) {
       send('error', { message: 'Model and prompt are required.' });
@@ -997,13 +1022,25 @@ async function handleClaudeRun(req, res) {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     };
 
-    const args = ['-p', prompt, '--model', model, '--output-format', 'stream-json', '--verbose'];
+    const permArgs = buildClaudePermissionArgs(permissionMode);
+    const args = [
+      '-p',
+      prompt,
+      '--model',
+      model,
+      ...permArgs,
+      '--output-format',
+      'stream-json',
+      '--include-partial-messages',
+      '--verbose',
+    ];
 
     send('claude_start', {
       binary: claudeBin,
       args,
       workspace,
       model,
+      permissionMode,
       injectedEnv,
     });
 
@@ -1015,8 +1052,9 @@ async function handleClaudeRun(req, res) {
       windowsHide: true,
     });
 
-    req.on('close', () => {
-      if (!child.killed) child.kill();
+    // Only terminate child if the browser genuinely aborts the SSE stream mid-run
+    res.on('close', () => {
+      if (!res.writableEnded && !child.killed) child.kill();
     });
 
     let stdoutBuf = '';
@@ -1061,7 +1099,8 @@ async function handleClaudeRun(req, res) {
   } catch (err) {
     send('error', { message: err.message });
   } finally {
-    res.end();
+    clearInterval(keepAlive);
+    if (!res.writableEnded) res.end();
   }
 }
 

@@ -6,7 +6,7 @@ const state = {
   models: [],
   runningModels: [],
   plugins: [],
-  enabledPlugins: new Set(['fs_list', 'fs_read', 'ollama_inspect', 'claude_delegate']),
+  enabledPlugins: new Set(['fs_list', 'fs_read', 'fs_write', 'shell_exec', 'ollama_inspect', 'claude_delegate']),
   installedSkills: [],
   enabledSkills: new Set(),
   ghPreset: 'all',
@@ -15,11 +15,13 @@ const state = {
   activeModel: '',
   claudeModel: '',
   claudePath: '',
+  claudePermissionMode: 'bypassPermissions',
   workspace: '',
   sessionId: null,
   messages: [], // { role: 'user'|'assistant', content }
   traceEvents: [],
   abortController: null,
+  claudeAbortController: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -466,6 +468,7 @@ async function runHarnessPrompt(promptText) {
 
   let rawThinking = '';
   let rawContent = '';
+  let lastContentStep = 1;
 
   state.abortController = new AbortController();
   $('sendPromptBtn').disabled = true;
@@ -487,6 +490,7 @@ async function runHarnessPrompt(promptText) {
         temperature: parseFloat($('tempInput').value),
         numCtx: parseInt($('numCtxSelect').value, 10),
         claudePath: state.claudePath,
+        claudePermissionMode: state.claudePermissionMode,
       },
       {
         session_init(d) {
@@ -510,6 +514,9 @@ async function runHarnessPrompt(promptText) {
           pushTrace('harness_notice', d.message);
         },
         thinking_delta(d) {
+          if (rawThinking && d.step && d.step !== lastContentStep) {
+            rawThinking += `\n\n--- Step ${d.step} ---\n`;
+          }
           rawThinking += d.delta;
           const card = ensureThinkCard(assistantEl, true);
           card.querySelector('.think-body').textContent = rawThinking;
@@ -517,6 +524,10 @@ async function runHarnessPrompt(promptText) {
           scrollChat();
         },
         content_delta(d) {
+          if (rawContent && d.step && d.step !== lastContentStep) {
+            rawContent += '\n\n';
+          }
+          if (d.step) lastContentStep = d.step;
           rawContent += d.delta;
           contentEl.innerHTML = renderMarkdown(rawContent);
           scrollChat();
@@ -773,18 +784,42 @@ async function testAnthropicBridge() {
 async function runClaudeLive(prompt) {
   const model = state.claudeModel || state.activeModel;
   if (!model || !prompt.trim()) return;
+  if (state.claudeAbortController) return;
 
   const out = $('claudeOutput');
   out.innerHTML = '';
   const btn = $('runClaudeBtn');
   btn.disabled = true;
+  $('stopClaudeBtn').classList.remove('hidden');
+  state.claudeAbortController = new AbortController();
+
+  let liveStreamDiv = null;
+  let liveStreamText = '';
+  let liveThinkText = '';
 
   function addEvent(type, body, cls = '') {
+    liveStreamDiv = null;
+    liveStreamText = '';
+    liveThinkText = '';
     const div = document.createElement('div');
     div.className = `c-event ${cls}`;
     div.innerHTML = `<div class="c-event-type">${escHtml(type)}</div><div>${body}</div>`;
     out.appendChild(div);
     out.scrollTop = out.scrollHeight;
+  }
+
+  function ensureLiveStreamCard() {
+    if (!liveStreamDiv) {
+      liveStreamDiv = document.createElement('div');
+      liveStreamDiv.className = 'c-event';
+      liveStreamDiv.innerHTML = `
+        <div class="c-event-type"><span class="pulse-dot"></span>LIVE STREAM (CLAUDE × OLLAMA)</div>
+        <div class="live-think muted mono" style="font-size:11px;white-space:pre-wrap;margin-bottom:6px;"></div>
+        <div class="live-text"></div>
+      `;
+      out.appendChild(liveStreamDiv);
+    }
+    return liveStreamDiv;
   }
 
   try {
@@ -795,35 +830,56 @@ async function runClaudeLive(prompt) {
         prompt,
         workspace: $('workspaceInput').value.trim(),
         claudePath: $('claudePathInput').value.trim(),
+        permissionMode: state.claudePermissionMode,
       },
       {
         claude_start(d) {
           addEvent(
             'CLAUDE CODE LAUNCHED',
-            `<code>${escHtml(d.binary)}</code> → <code>ANTHROPIC_BASE_URL=${escHtml(d.injectedEnv.ANTHROPIC_BASE_URL)}</code> · model <code>${escHtml(d.model)}</code>`
+            `<code>${escHtml(d.binary)}</code> · mode <code>${escHtml(d.permissionMode)}</code> → <code>ANTHROPIC_BASE_URL=${escHtml(d.injectedEnv.ANTHROPIC_BASE_URL)}</code> · model <code>${escHtml(d.model)}</code>`
           );
         },
         claude_event(ev) {
-          if (ev.type === 'system' && ev.subtype === 'init') {
-            addEvent('SYSTEM INIT', `Session <code>${escHtml(ev.session_id || '')}</code> · Tools: ${escHtml((ev.tools || []).slice(0, 8).join(', '))}`);
+          if (ev.type === 'stream_event') {
+            const delta = ev.event?.delta;
+            if (delta?.type === 'thinking_delta' && delta.thinking) {
+              const card = ensureLiveStreamCard();
+              liveThinkText += delta.thinking;
+              card.querySelector('.live-think').textContent = `[thinking] ${liveThinkText.slice(-900)}`;
+              out.scrollTop = out.scrollHeight;
+            } else if (delta?.type === 'text_delta' && delta.text) {
+              const card = ensureLiveStreamCard();
+              liveStreamText += delta.text;
+              card.querySelector('.live-text').innerHTML = renderMarkdown(liveStreamText);
+              out.scrollTop = out.scrollHeight;
+            }
+          } else if (ev.type === 'system' && ev.subtype === 'init') {
+            addEvent(
+              'SYSTEM INIT',
+              `Session <code>${escHtml(ev.session_id || '')}</code> · Permission: <code>${escHtml(ev.permissionMode || state.claudePermissionMode)}</code> · Tools: ${escHtml((ev.tools || []).slice(0, 10).join(', '))}`
+            );
           } else if (ev.type === 'assistant') {
             const parts = (ev.message?.content || [])
               .map((c) => {
-                if (c.type === 'thinking') return `<em>[thinking] ${escHtml(c.thinking || '')}</em>`;
-                if (c.type === 'tool_use') return `<code>tool_use: ${escHtml(c.name)}(${escHtml(JSON.stringify(c.input))})</code>`;
+                if (c.type === 'thinking') return `<em class="muted">[thinking] ${escHtml((c.thinking || '').slice(0, 400))}</em>`;
+                if (c.type === 'tool_use') return `<code>⚙ tool_use: ${escHtml(c.name)}(${escHtml(JSON.stringify(c.input).slice(0, 300))})</code>`;
                 if (c.type === 'text') return renderMarkdown(c.text || '');
                 return escHtml(JSON.stringify(c));
               })
               .join('<br>');
             addEvent('CLAUDE ASSISTANT (VIA OLLAMA)', parts || escHtml(JSON.stringify(ev)));
+          } else if (ev.type === 'user') {
+            const toolResults = (ev.message?.content || [])
+              .filter((c) => c.type === 'tool_result')
+              .map((c) => `<code>✓ tool_result: ${escHtml(String(typeof c.content === 'string' ? c.content : JSON.stringify(c.content)).slice(0, 350))}</code>`)
+              .join('<br>');
+            if (toolResults) addEvent('TOOL RESULT', toolResults);
           } else if (ev.type === 'result') {
             addEvent(
               `FINAL RESULT (${ev.duration_ms || 0} ms · $0.00 LOCAL)`,
               renderMarkdown(ev.result || JSON.stringify(ev)),
               'result'
             );
-          } else {
-            addEvent(ev.type || 'EVENT', `<code>${escHtml(JSON.stringify(ev).slice(0, 500))}</code>`);
           }
         },
         claude_raw(d) {
@@ -835,12 +891,19 @@ async function runClaudeLive(prompt) {
         claude_done(d) {
           addEvent('PROCESS EXIT', `Claude Code exited with code ${d.exitCode}`);
         },
-      }
+      },
+      state.claudeAbortController.signal
     );
   } catch (err) {
-    addEvent('ERROR', escHtml(err.message), 'err');
+    if (err.name === 'AbortError') {
+      addEvent('STOPPED', 'Stopped by user.');
+    } else {
+      addEvent('ERROR', escHtml(err.message), 'err');
+    }
   } finally {
+    state.claudeAbortController = null;
     btn.disabled = false;
+    $('stopClaudeBtn').classList.add('hidden');
   }
 }
 
@@ -1233,6 +1296,15 @@ function init() {
     state.claudeModel = e.target.value;
     $('bridgeTargetModel').textContent = state.claudeModel;
     await refreshSnippets();
+  });
+
+  $('claudePermSelect').addEventListener('change', (e) => {
+    state.claudePermissionMode = e.target.value;
+    toast(`Claude Code permission mode: ${state.claudePermissionMode}`);
+  });
+
+  $('stopClaudeBtn').addEventListener('click', () => {
+    state.claudeAbortController?.abort();
   });
 
   $('claudePathInput').addEventListener('change', (e) => {

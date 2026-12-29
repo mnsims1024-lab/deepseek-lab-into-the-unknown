@@ -124,10 +124,10 @@
             <div class="control-group">
               <label for="numCtxSelect">Context</label>
               <select id="numCtxSelect" class="select-input compact">
-                <option value="8192">8K</option>
-                <option value="16384" selected>16K</option>
-                <option value="32768">32K</option>
+                <option value="16384">16K</option>
+                <option value="32768" selected>32K</option>
                 <option value="65536">64K</option>
+                <option value="131072">128K</option>
               </select>
             </div>
             <div class="control-group">
@@ -424,9 +424,18 @@
               <select id="claudeModelSelect" class="select-input"></select>
             </div>
             <div class="control-group">
-              <label for="claudePathInput">Claude Code Binary Path (Auto-Detected)</label>
-              <input type="text" id="claudePathInput" class="mono-input" placeholder="Path to claude.exe or claude.cmd" />
+              <label for="claudePermSelect">Claude Code Permission Mode (Headless)</label>
+              <select id="claudePermSelect" class="select-input">
+                <option value="acceptEdits">Accept File Edits (Read/Write/Edit in workspace)</option>
+                <option value="bypassPermissions" selected>Full Autonomy (File Edits + Shell/Test Commands)</option>
+                <option value="plan">Plan / Read-Only (No writes or shell)</option>
+              </select>
             </div>
+          </div>
+
+          <div class="control-group" style="margin-bottom:12px;">
+            <label for="claudePathInput">Claude Code Binary Path (Auto-Detected)</label>
+            <input type="text" id="claudePathInput" class="mono-input" placeholder="Path to claude.exe or claude.cmd" />
           </div>
 
           <div class="action-row">
@@ -461,8 +470,11 @@
             <form id="claudeRunForm" class="claude-run-form">
               <textarea id="claudePromptInput" rows="3" placeholder="Ask Claude Code to inspect files, write code, or explain something in your workspace using your local Ollama model…"></textarea>
               <div class="action-row space-between">
-                <span class="hint">Injects <code>ANTHROPIC_BASE_URL=http://127.0.0.1:11434</code> + <code>ANTHROPIC_AUTH_TOKEN=ollama</code> automatically.</span>
-                <button type="submit" class="btn btn-primary" id="runClaudeBtn">Run Claude Code on Ollama</button>
+                <span class="hint">Streams live partial tokens via <code>ANTHROPIC_BASE_URL=http://127.0.0.1:11434</code> using your chosen permission mode.</span>
+                <div class="composer-buttons">
+                  <button type="button" class="btn btn-ghost hidden" id="stopClaudeBtn">Stop</button>
+                  <button type="submit" class="btn btn-primary" id="runClaudeBtn">Run Claude Code on Ollama</button>
+                </div>
               </div>
             </form>
             <div class="claude-stream-output" id="claudeOutput">
