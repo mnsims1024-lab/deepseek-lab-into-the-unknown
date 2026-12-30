@@ -1316,20 +1316,36 @@ async function inspectGithubRepo(owner, repo) {
       $('ghInsSkillsList').querySelectorAll('.install-skill-btn').forEach((btn) => {
         btn.addEventListener('click', async () => {
           btn.disabled = true;
-          btn.textContent = 'Installing…';
+          btn.textContent = 'Loading preview…';
+          const installBody = {
+            owner: info.owner,
+            repo: info.repo,
+            branch: info.defaultBranch,
+            skillPath: btn.dataset.path,
+            skillName: btn.dataset.name,
+            alsoClaude: $('ghAlsoClaudeCheck').checked,
+            token: $('ghTokenInput').value.trim(),
+          };
           try {
+            // Skill Preview: read the whole SKILL.md before it becomes the agent's instructions
+            const preview = await fetch('/api/github/install-skill', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...installBody, previewOnly: true }),
+            }).then((r) => r.json());
+            if (preview.error) throw new Error(preview.error);
+            const approved = await showSkillPreview(preview, `${info.owner}/${info.repo}`, btn.dataset.path, installBody.alsoClaude);
+            if (!approved) {
+              btn.disabled = false;
+              btn.textContent = 'Install Skill';
+              toast('Skill not installed');
+              return;
+            }
+            btn.textContent = 'Installing…';
             const res = await fetch('/api/github/install-skill', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                owner: info.owner,
-                repo: info.repo,
-                branch: info.defaultBranch,
-                skillPath: btn.dataset.path,
-                skillName: btn.dataset.name,
-                alsoClaude: $('ghAlsoClaudeCheck').checked,
-                token: $('ghTokenInput').value.trim(),
-              }),
+              body: JSON.stringify({ ...installBody, expectedSha256: preview.sha256 }),
             }).then((r) => r.json());
             if (res.error) throw new Error(res.error);
             state.enabledSkills.add(res.id);
@@ -1597,3 +1613,42 @@ function init() {
 }
 
 init();
+
+
+// ---------------------------------------------------------------------------
+// Skill Preview: big, readable view of a GitHub SKILL.md before installing it
+// ---------------------------------------------------------------------------
+function showSkillPreview(preview, repoName, skillPath, alsoClaude) {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'skill-preview-backdrop';
+    backdrop.innerHTML = `
+      <div class="skill-preview" role="dialog" aria-modal="true" aria-labelledby="skillPreviewTitle">
+        <h2 id="skillPreviewTitle">Read before installing: ${escHtml(preview.name || 'Skill')}</h2>
+        <p class="skill-preview-source">From ${escHtml(repoName)} · ${escHtml(skillPath)}</p>
+        <p class="skill-preview-warn">These words become instructions for your agent${alsoClaude ? ' and for Claude Code' : ''}. With your blocks off, the agent may follow them without stopping. Install only if you trust every line.</p>
+        <pre class="skill-preview-text"></pre>
+        <div class="skill-preview-actions">
+          <button type="button" class="mini-btn skill-preview-cancel">Cancel</button>
+          <button type="button" class="mini-btn skill-preview-install">Install this skill</button>
+        </div>
+      </div>`;
+    backdrop.querySelector('.skill-preview-text').textContent = preview.content || '';
+    const done = (ok) => {
+      document.removeEventListener('keydown', onKey);
+      backdrop.remove();
+      resolve(ok);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') done(false);
+    };
+    backdrop.querySelector('.skill-preview-cancel').addEventListener('click', () => done(false));
+    backdrop.querySelector('.skill-preview-install').addEventListener('click', () => done(true));
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) done(false);
+    });
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(backdrop);
+    backdrop.querySelector('.skill-preview-cancel').focus();
+  });
+}

@@ -304,6 +304,15 @@ const HARNESS_PLUGINS = {
     async execute(args, ctx) {
       const cmd = String(args?.command || '').trim();
       if (!cmd) return { error: 'Empty command' };
+      if (!ctx.allowOutsideWorkspace) {
+        const outside = shellPathOutsideWorkspace(cmd, ctx.workspace);
+        if (outside) {
+          return {
+            permissionBlocked: true,
+            error: `This command reaches outside the workspace folder ("${outside}"). Stay inside the workspace, or the user can turn ON "Allow Paths Outside Workspace" in the Permissions drawer to allow it.`,
+          };
+        }
+      }
       const timeoutMs = Number(ctx.commandTimeoutMs ?? 120000);
       return new Promise((resolve) => {
         const isWin = process.platform === 'win32';
@@ -377,10 +386,53 @@ const HARNESS_PLUGINS = {
   },
 };
 
+function isInsideRoot(root, target, p = path) {
+  const r = p.resolve(root).toLowerCase();
+  const t = p.resolve(target).toLowerCase();
+  if (t === r) return true;
+  const withSep = r.endsWith(p.sep) ? r : r + p.sep;
+  return t.startsWith(withSep);
+}
+
+// Shell Path Guard: when "Allow Paths Outside Workspace" is OFF, refuse shell
+// commands that name a folder outside the workspace. It catches model mistakes
+// (like deleting files in your Documents); it is a guard, not a sandbox.
+const HOME_SHORTCUTS = /(^|[\s"'=(;|&])~(?=$|[\\/\s"'])|\$HOME\b|\$env:(USERPROFILE|HOMEPATH|HOMEDRIVE|HOME|APPDATA|LOCALAPPDATA|ONEDRIVE\w*|PUBLIC|SYSTEMROOT|WINDIR|PROGRAMFILES\w*|PROGRAMDATA|TEMP|TMP)\b|%(USERPROFILE|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA|ONEDRIVE\w*|PUBLIC|SYSTEMROOT|WINDIR|PROGRAMFILES\w*|PROGRAMDATA|TEMP|TMP)%/i;
+function shellPathOutsideWorkspace(command, workspace, p = path, isWin = process.platform === 'win32') {
+  const root = p.resolve(workspace || DEFAULT_WORKSPACE);
+  const home = command.match(HOME_SHORTCUTS);
+  if (home) return home[0].trim();
+  const stop = `\\s"'\`;|&<>(),`;
+  const candidates = [];
+  const patterns = [
+    new RegExp(`[A-Za-z]:[\\\\/][^${stop}]*`, 'g'), // C:\Users\... or C:/...
+    new RegExp(`\\\\\\\\[^${stop}]+`, 'g'), // \\server\share
+    new RegExp(`(?:^|[${stop}=])((?:\\.\\.|[^${stop}=]*?[\\\\/]\\.\\.)(?:[\\\\/][^${stop}]*)?)(?=$|[${stop}])`, 'g'), // anything with ..
+  ];
+  if (isWin) patterns.push(new RegExp(`(?:^|[${stop}=])([\\\\/][^${stop}=\\\\/]+[\\\\/][^${stop}]*)`, 'g')); // \Users\x or /Users/x
+  else patterns.push(new RegExp(`(?:^|[${stop}=])(\\/[^${stop}]*)`, 'g')); // /home/x, /etc
+  for (const re of patterns) {
+    for (const m of command.matchAll(re)) candidates.push((m[1] ?? m[0]).trim());
+  }
+  for (const c of candidates) {
+    if (!c) continue;
+    if (!isWin && /^\/dev\/(null|stdout|stderr)$/.test(c)) continue;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(c)) continue; // web addresses like https://
+    let target;
+    try {
+      target = p.resolve(root, c);
+    } catch {
+      continue;
+    }
+    if (!isInsideRoot(root, target, p)) return c;
+  }
+  return null;
+}
+
 function safeWorkspacePath(workspace, relPath, allowOutside = false) {
   const root = path.resolve(workspace || DEFAULT_WORKSPACE);
   const resolved = path.resolve(root, relPath || '.');
-  if (!allowOutside && !resolved.toLowerCase().startsWith(root.toLowerCase())) {
+  if (!allowOutside && !isInsideRoot(root, resolved)) {
     throw new Error(`Path "${relPath}" is outside the workspace folder. Toggle "Allow Paths Outside Workspace" ON in the Permissions drawer if you want to permit this.`);
   }
   return resolved;
@@ -1533,7 +1585,7 @@ async function handleGithubInspect(res, urlObj) {
 
 async function handleGithubInstallSkill(req, res) {
   try {
-    const { owner, repo, branch = 'main', skillPath, skillName, alsoClaude = true, token = '' } = await readBody(req);
+    const { owner, repo, branch = 'main', skillPath, skillName, alsoClaude = true, token = '', previewOnly = false, expectedSha256 = '' } = await readBody(req);
     if (!owner || !repo || !skillPath) {
       return sendJson(res, 400, { error: 'owner, repo, and skillPath are required' });
     }
@@ -1542,7 +1594,17 @@ async function handleGithubInstallSkill(req, res) {
       return sendJson(res, 404, { error: `Could not fetch ${skillPath} from ${owner}/${repo}` });
     }
 
+    const sha256 = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
     const parsed = parseSkillFrontmatter(content, skillName || repo);
+
+    // Skill Preview: show the full SKILL.md first; install only the exact text the user read
+    if (previewOnly) {
+      return sendJson(res, 200, { ok: true, preview: true, name: parsed.name || skillName || repo, description: parsed.description, content, sha256 });
+    }
+    if (!expectedSha256 || expectedSha256 !== sha256) {
+      return sendJson(res, 409, { error: 'This skill changed on GitHub since you previewed it (or was not previewed). Preview it again before installing.' });
+    }
+
     const safeId = String(skillName || parsed.name || repo)
       .toLowerCase()
       .replace(/[^a-z0-9._-]+/g, '-')
