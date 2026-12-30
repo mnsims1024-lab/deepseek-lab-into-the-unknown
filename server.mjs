@@ -476,7 +476,6 @@ function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
     'Cache-Control': 'no-store',
   });
   res.end(body);
@@ -487,7 +486,6 @@ function startSse(res) {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
-    'Access-Control-Allow-Origin': '*',
   });
   return (event, data) => {
     if (res.writableEnded) return;
@@ -1671,19 +1669,73 @@ function serveStatic(req, res, pathname) {
 }
 
 // ---------------------------------------------------------------------------
+// Own-Page Guard: only the lab's own page may send it jobs
+// ---------------------------------------------------------------------------
+// The lab can run shell commands and Claude Code with no stops, so other
+// websites open in your browser must not be able to reach its /api/ routes.
+// Requests from tools on this computer that send no browser Origin (like curl)
+// still work. Set LAB_EXTRA_ORIGINS="http://other-host:3085" (comma separated)
+// if you deliberately open the lab from another address.
+const ALLOWED_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', String(HOST).toLowerCase()]);
+const ALLOWED_ORIGINS = new Set(
+  [...ALLOWED_HOSTNAMES]
+    .filter((h) => h && h !== '0.0.0.0' && h !== '::')
+    .map((h) => `http://${h}:${PORT}`)
+    .concat(
+      String(process.env.LAB_EXTRA_ORIGINS || '')
+        .split(',')
+        .map((s) => s.trim().replace(/\/$/, '').toLowerCase())
+        .filter(Boolean),
+    ),
+);
+
+function hostHeaderAllowed(req) {
+  const host = String(req.headers.host || '').toLowerCase();
+  if (!host) return false;
+  const name = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0];
+  if (ALLOWED_HOSTNAMES.has(name)) return true;
+  // Bound to all interfaces on purpose (HOST=0.0.0.0): allow listed extra origins' hosts
+  for (const o of ALLOWED_ORIGINS) {
+    try {
+      if (new URL(o).host === host) return true;
+    } catch {
+      // ignore bad entries
+    }
+  }
+  return false;
+}
+
+function checkOwnPage(req) {
+  // Blocks look-alike addresses that point back at this computer (DNS rebinding)
+  if (!hostHeaderAllowed(req)) return 'Unknown Host header';
+  // Browsers mark requests that come from another website
+  const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (fetchSite === 'cross-site') return 'Request came from another website';
+  const origin = req.headers.origin;
+  if (origin !== undefined && !ALLOWED_ORIGINS.has(String(origin).toLowerCase())) {
+    return `Origin ${origin} is not the lab's own page`;
+  }
+  // Jobs must be sent as JSON, which other websites cannot do without asking first
+  if (req.method === 'POST') {
+    const type = String(req.headers['content-type'] || '').toLowerCase();
+    if (!type.startsWith('application/json')) return 'Jobs must be sent as JSON';
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // Main HTTP Server
 // ---------------------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
-  const urlObj = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
+  const urlObj = new URL(req.url || '/', `http://${HOST}:${PORT}`);
   const { pathname } = urlObj;
 
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-    });
-    return res.end();
+  if (pathname.startsWith('/api/') || req.method === 'OPTIONS') {
+    const refusal = req.method === 'OPTIONS' ? 'Other websites are not allowed' : checkOwnPage(req);
+    if (refusal) {
+      console.warn(`  [own-page guard] refused ${req.method} ${pathname}: ${refusal}`);
+      return sendJson(res, 403, { error: `Refused: ${refusal}. Open the lab at http://127.0.0.1:${PORT}.` });
+    }
   }
 
   try {

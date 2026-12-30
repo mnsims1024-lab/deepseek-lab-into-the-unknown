@@ -39,6 +39,17 @@ Then open **http://127.0.0.1:3085** in your browser.
 | `HOST` | `127.0.0.1` | Bind host |
 | `OLLAMA_HOST` | `http://127.0.0.1:11434` | Local Ollama base URL |
 | `GITHUB_TOKEN` | *(none)* | Optional GitHub token for higher GitHub API search rate limits |
+| `LAB_EXTRA_ORIGINS` | *(none)* | Extra page addresses allowed to send jobs, comma separated |
+
+## Safety: Own-Page Guard
+The lab can run shell commands and Claude Code with no stops, so it only takes jobs from its own page.
+
+- Requests to `/api/` from other websites open in your browser are refused (403), and the server no longer sends an open `Access-Control-Allow-Origin: *` header.
+- Look-alike addresses that point back at your computer are refused (Host header check).
+- Jobs must be sent as JSON, which other websites can't do without asking first.
+- Tools on your own computer that send no browser Origin (like `curl`) still work.
+- Each refusal is printed in the lab's window as `[own-page guard] refused ...`.
+- Opening the lab from another address on purpose? Set `LAB_EXTRA_ORIGINS` (comma separated, like `http://192.168.1.20:3085`).
 
 ## License
 MIT
