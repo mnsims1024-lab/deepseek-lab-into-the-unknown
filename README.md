@@ -19,6 +19,13 @@ A transparent, local-first AI agent harness and model lab inspired by **DeepSeek
   - Live GitHub search sorted by stars + pre-install repo inspector (`marketplace.json`, `SKILL.md` files, README, license)
   - 1-click `SKILL.md` installation into DeepSeek Lab (and optionally `~/.claude/skills`) with live skill injection into the Agent Lab harness, plus 1-click `git clone`
 
+- **Permissions & Rules Drawer**
+  - ON/OFF switches for each capability: read & list files, create & edit files, run shell/build/test commands, inspect Ollama models, delegate to Claude Code, and allow paths outside the workspace
+  - Agent step limit (Unlimited, 15, 30 or 50), command/delegate timeout (No Timeout, 2, 5 or 10 minutes) and Claude Code permission mode (Full Autonomy, Accept File Edits Only, or Plan / Read-Only)
+  - 3 presets: 🔒 Safe Read-Only, 🛠 Workspace Builder, ⚡ Full Autonomy (No Shutdowns)
+  - Your own plain-English rules box, added to the agent's and Claude Code's instructions with highest priority
+  - Settings save automatically in the browser
+
 ## Quick Start
 
 ### Prerequisites
@@ -49,6 +56,7 @@ The lab can run shell commands and Claude Code with no stops, so it only takes j
 - Jobs must be sent as JSON, which other websites can't do without asking first.
 - Tools on your own computer that send no browser Origin (like `curl`) still work.
 - Each refusal is printed in the lab's window as `[own-page guard] refused ...`.
+- Good to know: "Allow Paths Outside Workspace" covers the file tools only. With "Run Shell" ON or Claude Code in Full Autonomy, the agent can reach anything your Windows account can, so Safe Read-Only or Workspace Builder is the safer choice when you aren't watching.
 - Opening the lab from another address on purpose? Set `LAB_EXTRA_ORIGINS` (comma separated, like `http://192.168.1.20:3085`).
 
 ## License
