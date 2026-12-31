@@ -5,6 +5,7 @@ const DEFAULT_CUSTOM_RULES =
   'You have my full permission to build complete, practical features inside my workspace (including custom timers, Web Audio sounds, local scripts, and interactive UI) without adding unnecessary restrictions. Only avoid destructive actions outside my workspace.';
 
 const PERMS_STORAGE_KEY = 'deepseek_lab_permissions_v1';
+const MODEL_STORAGE_KEY = 'deepseek_lab_models_v1';
 
 const state = {
   status: null,
@@ -166,11 +167,26 @@ async function loadStatus() {
       $('claudeBinShort').textContent = 'Set path below';
     }
 
-    // Pick smart default model (prefer DeepSeek first, then any local model)
+    // Pick smart default model: GPT-OSS-20B first, then DeepSeek, then any local model.
     const preferred =
+      state.models.find((m) => /gpt-oss/i.test(m.name) && /20b/i.test(m.name))?.name ||
+      state.models.find((m) => /gpt-oss/i.test(m.name))?.name ||
       state.models.find((m) => /deepseek/i.test(m.name))?.name ||
       state.models[0]?.name ||
       '';
+
+    // Restore an explicit model choice across reloads. localStorage otherwise only
+    // holds permissions, so a hand-picked model was silently reverting every reload.
+    const savedModels = loadModelChoice();
+    if (savedModels.activeModel && state.models.some((m) => m.name === savedModels.activeModel)) {
+      state.activeModel = savedModels.activeModel;
+    }
+    if (savedModels.claudeModel && state.models.some((m) => m.name === savedModels.claudeModel)) {
+      state.claudeModel = savedModels.claudeModel;
+    }
+    if (savedModels.plannerModel && state.models.some((m) => m.name === savedModels.plannerModel)) {
+      state.plannerModel = savedModels.plannerModel;
+    }
 
     if (!state.activeModel || !state.models.some((m) => m.name === state.activeModel)) {
       state.activeModel = preferred;
@@ -215,6 +231,29 @@ async function loadStatus() {
     $('ollamaLed').className = 'status-led offline';
     $('ollamaStatusText').textContent = 'Lab Server Offline — Run Start DeepSeek Lab.bat';
     console.error('loadStatus error:', err);
+  }
+}
+
+function loadModelChoice() {
+  try {
+    return JSON.parse(localStorage.getItem(MODEL_STORAGE_KEY) || '{}') || {};
+  } catch {
+    return {}; // ignore malformed localStorage
+  }
+}
+
+function saveModelChoice() {
+  try {
+    localStorage.setItem(
+      MODEL_STORAGE_KEY,
+      JSON.stringify({
+        activeModel: state.activeModel,
+        claudeModel: state.claudeModel,
+        plannerModel: state.plannerModel,
+      })
+    );
+  } catch {
+    // ignore storage errors (private mode / quota)
   }
 }
 
@@ -644,6 +683,11 @@ async function runHarnessPrompt(promptText) {
   let rawThinking = '';
   let rawContent = '';
   let lastContentStep = 1;
+  let committedToHistory = false;
+
+  // Snapshot prior messages before adding this turn so interruptions never erase conversation context
+  const historyForRequest = [...state.messages];
+  state.messages.push({ role: 'user', content: promptText });
 
   state.abortController = new AbortController();
   $('sendPromptBtn').disabled = true;
@@ -656,7 +700,7 @@ async function runHarnessPrompt(promptText) {
         sessionId: state.sessionId,
         model: state.activeModel,
         prompt: promptText,
-        messages: state.messages,
+        messages: historyForRequest,
         systemPrompt: $('sysPromptInput').value || DEFAULT_SYSTEM_PROMPT,
         enabledPlugins: [...state.enabledPlugins],
         enabledSkills: [...state.enabledSkills],
@@ -760,14 +804,19 @@ async function runHarnessPrompt(promptText) {
         },
         done() {
           setPipelineStage('done', 'Complete · $0.00 local');
-          state.messages.push({ role: 'user', content: promptText });
-          if (rawContent) state.messages.push({ role: 'assistant', content: rawContent });
+          if (rawContent) {
+            state.messages.push({ role: 'assistant', content: rawContent });
+            committedToHistory = true;
+          }
           loadSessions();
         },
       },
       state.abortController.signal
     );
   } catch (err) {
+    if (!committedToHistory && rawContent) {
+      state.messages.push({ role: 'assistant', content: rawContent + '\n\n[interrupted]' });
+    }
     if (err.name !== 'AbortError') {
       const msg = /failed to fetch/i.test(err.message)
         ? 'Cannot reach the local DeepSeek Lab server (127.0.0.1:3085). Refresh the page, or double-click "Start DeepSeek Lab.bat" in your Desktop deepseek-lab folder.'
@@ -1976,11 +2025,13 @@ function init() {
 
   $('activeModelSelect').addEventListener('change', (e) => {
     state.activeModel = e.target.value;
+    saveModelChoice();
     renderInstalledModels();
   });
 
   $('claudeModelSelect').addEventListener('change', async (e) => {
     state.claudeModel = e.target.value;
+    saveModelChoice();
     $('bridgeTargetModel').textContent = state.claudeModel;
     await refreshSnippets();
   });
@@ -2006,6 +2057,7 @@ function init() {
   });
   $('plannerModelSelect').addEventListener('change', (e) => {
     state.plannerModel = e.target.value;
+    saveModelChoice();
   });
 
   $('fileUploadInput').addEventListener('change', (e) => {

@@ -456,11 +456,16 @@ const HARNESS_PLUGINS = {
       const timeoutMs = Number(ctx.commandTimeoutMs ?? 120000);
       return new Promise((resolve) => {
         const isWin = process.platform === 'win32';
-        const child = spawn(isWin ? 'powershell.exe' : 'sh', isWin ? ['-NoProfile', '-Command', cmd] : ['-c', cmd], {
-          cwd: ctx.workspace,
-          env: buildAugmentedEnv(),
-          windowsHide: true,
-        });
+        const child = spawn(
+          isWin ? 'powershell.exe' : 'sh',
+          isWin ? ['-NoProfile', '-NonInteractive', '-Command', cmd] : ['-c', cmd],
+          {
+            cwd: ctx.workspace,
+            env: buildAugmentedEnv(),
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          }
+        );
         let stdout = '';
         let stderr = '';
         const timer =
@@ -856,7 +861,7 @@ async function handleHarnessRun(req, res) {
     const prompt = String(body.prompt || '').trim();
     const systemPrompt = String(
       body.systemPrompt ||
-        'You are DeepSeek Harness ("Into the Unknown"), a transparent local AI research & engineering agent running on Ollama. Think clearly, use enabled workspace tools (including fs_write and shell_exec when enabled) to build and verify projects directly, and explain your findings concisely.'
+        'You are DeepSeek Harness ("Into the Unknown"), a transparent local AI research & engineering agent running on Ollama. Stay strictly focused on the user\'s current project inside the workspace. On Windows, shell_exec runs PowerShell 5.1 (not bash): use curl.exe (never bare curl), PowerShell cmdlets instead of head/ls -la/2>/dev/null, and verify code with node --check.'
     );
     const enabledPlugins = Array.isArray(body.enabledPlugins)
       ? body.enabledPlugins
