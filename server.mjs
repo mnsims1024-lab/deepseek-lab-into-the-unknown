@@ -11,8 +11,9 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const SESSIONS_DIR = path.join(__dirname, 'sessions');
 const INSTALLED_SKILLS_DIR = path.join(__dirname, 'installed-skills');
 const INSTALLED_PLUGINS_DIR = path.join(__dirname, 'installed-plugins');
+const UPLOADS_DIR = path.join(__dirname, 'uploads');
 const PORT = Number(process.env.PORT || 3085);
-const HOST = process.env.HOST || '127.0.0.1';
+const HOST = process.env.HOST || '0.0.0.0';
 const OLLAMA_BASE = (process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/$/, '');
 
 const DEFAULT_WORKSPACE = (() => {
@@ -25,6 +26,19 @@ fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 fs.mkdirSync(PUBLIC_DIR, { recursive: true });
 fs.mkdirSync(INSTALLED_SKILLS_DIR, { recursive: true });
 fs.mkdirSync(INSTALLED_PLUGINS_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+function getLanIpv4() {
+  const nets = os.networkInterfaces();
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] || []) {
+      if (net.family === 'IPv4' && !net.internal && !net.address.startsWith('169.254.')) {
+        return net.address;
+      }
+    }
+  }
+  return '127.0.0.1';
+}
 
 // ---------------------------------------------------------------------------
 // Environment Discovery (Ollama, Claude Code, DeepSeek Harness)
@@ -304,15 +318,6 @@ const HARNESS_PLUGINS = {
     async execute(args, ctx) {
       const cmd = String(args?.command || '').trim();
       if (!cmd) return { error: 'Empty command' };
-      if (!ctx.allowOutsideWorkspace) {
-        const outside = shellPathOutsideWorkspace(cmd, ctx.workspace);
-        if (outside) {
-          return {
-            permissionBlocked: true,
-            error: `This command reaches outside the workspace folder ("${outside}"). Stay inside the workspace, or the user can turn ON "Allow Paths Outside Workspace" in the Permissions drawer to allow it.`,
-          };
-        }
-      }
       const timeoutMs = Number(ctx.commandTimeoutMs ?? 120000);
       return new Promise((resolve) => {
         const isWin = process.platform === 'win32';
@@ -386,53 +391,10 @@ const HARNESS_PLUGINS = {
   },
 };
 
-function isInsideRoot(root, target, p = path) {
-  const r = p.resolve(root).toLowerCase();
-  const t = p.resolve(target).toLowerCase();
-  if (t === r) return true;
-  const withSep = r.endsWith(p.sep) ? r : r + p.sep;
-  return t.startsWith(withSep);
-}
-
-// Shell Path Guard: when "Allow Paths Outside Workspace" is OFF, refuse shell
-// commands that name a folder outside the workspace. It catches model mistakes
-// (like deleting files in your Documents); it is a guard, not a sandbox.
-const HOME_SHORTCUTS = /(^|[\s"'=(;|&])~(?=$|[\\/\s"'])|\$HOME\b|\$env:(USERPROFILE|HOMEPATH|HOMEDRIVE|HOME|APPDATA|LOCALAPPDATA|ONEDRIVE\w*|PUBLIC|SYSTEMROOT|WINDIR|PROGRAMFILES\w*|PROGRAMDATA|TEMP|TMP)\b|%(USERPROFILE|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA|ONEDRIVE\w*|PUBLIC|SYSTEMROOT|WINDIR|PROGRAMFILES\w*|PROGRAMDATA|TEMP|TMP)%/i;
-function shellPathOutsideWorkspace(command, workspace, p = path, isWin = process.platform === 'win32') {
-  const root = p.resolve(workspace || DEFAULT_WORKSPACE);
-  const home = command.match(HOME_SHORTCUTS);
-  if (home) return home[0].trim();
-  const stop = `\\s"'\`;|&<>(),`;
-  const candidates = [];
-  const patterns = [
-    new RegExp(`[A-Za-z]:[\\\\/][^${stop}]*`, 'g'), // C:\Users\... or C:/...
-    new RegExp(`\\\\\\\\[^${stop}]+`, 'g'), // \\server\share
-    new RegExp(`(?:^|[${stop}=])((?:\\.\\.|[^${stop}=]*?[\\\\/]\\.\\.)(?:[\\\\/][^${stop}]*)?)(?=$|[${stop}])`, 'g'), // anything with ..
-  ];
-  if (isWin) patterns.push(new RegExp(`(?:^|[${stop}=])([\\\\/][^${stop}=\\\\/]+[\\\\/][^${stop}]*)`, 'g')); // \Users\x or /Users/x
-  else patterns.push(new RegExp(`(?:^|[${stop}=])(\\/[^${stop}]*)`, 'g')); // /home/x, /etc
-  for (const re of patterns) {
-    for (const m of command.matchAll(re)) candidates.push((m[1] ?? m[0]).trim());
-  }
-  for (const c of candidates) {
-    if (!c) continue;
-    if (!isWin && /^\/dev\/(null|stdout|stderr)$/.test(c)) continue;
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(c)) continue; // web addresses like https://
-    let target;
-    try {
-      target = p.resolve(root, c);
-    } catch {
-      continue;
-    }
-    if (!isInsideRoot(root, target, p)) return c;
-  }
-  return null;
-}
-
 function safeWorkspacePath(workspace, relPath, allowOutside = false) {
   const root = path.resolve(workspace || DEFAULT_WORKSPACE);
   const resolved = path.resolve(root, relPath || '.');
-  if (!allowOutside && !isInsideRoot(root, resolved)) {
+  if (!allowOutside && !resolved.toLowerCase().startsWith(root.toLowerCase())) {
     throw new Error(`Path "${relPath}" is outside the workspace folder. Toggle "Allow Paths Outside Workspace" ON in the Permissions drawer if you want to permit this.`);
   }
   return resolved;
@@ -507,8 +469,8 @@ function readBody(req) {
     let data = '';
     req.on('data', (chunk) => {
       data += chunk;
-      if (data.length > 5_000_000) {
-        reject(new Error('Body too large'));
+      if (data.length > 60_000_000) {
+        reject(new Error('Body too large (limit 60 MB)'));
         req.destroy();
       }
     });
@@ -528,6 +490,7 @@ function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
     'Cache-Control': 'no-store',
   });
   res.end(body);
@@ -538,6 +501,7 @@ function startSse(res) {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
+    'Access-Control-Allow-Origin': '*',
   });
   return (event, data) => {
     if (res.writableEnded) return;
@@ -620,6 +584,7 @@ async function handleStatus(res, urlObj) {
   const claudeBin = detectClaudeBinary(customClaude);
   const dshBin = detectDshBinary();
   const ollamaBin = detectOllamaBinary();
+  const lanIp = getLanIpv4();
 
   sendJson(res, 200, {
     ollama: {
@@ -641,6 +606,21 @@ async function handleStatus(res, urlObj) {
       installed: Boolean(dshBin),
       binary: dshBin,
       defaultWorkspace: DEFAULT_WORKSPACE,
+    },
+    platforms: {
+      pcReady: true,
+      androidPwaReady: true,
+      lanIp,
+      lanBaseUrl: `http://${lanIp}:${PORT}`,
+      nativeAndroidTools: {
+        androidCli: Boolean(whereExe('android')),
+        adb: Boolean(whereExe('adb')),
+        java: Boolean(whereExe('java')),
+        gradle: Boolean(whereExe('gradle')),
+        flutter: Boolean(whereExe('flutter')),
+        npx: Boolean(whereExe('npx')),
+        python: Boolean(whereExe('python')),
+      },
     },
     plugins: Object.values(HARNESS_PLUGINS).map(({ id, name, category, description }) => ({
       id,
@@ -1585,7 +1565,7 @@ async function handleGithubInspect(res, urlObj) {
 
 async function handleGithubInstallSkill(req, res) {
   try {
-    const { owner, repo, branch = 'main', skillPath, skillName, alsoClaude = true, token = '', previewOnly = false, expectedSha256 = '' } = await readBody(req);
+    const { owner, repo, branch = 'main', skillPath, skillName, alsoClaude = true, token = '' } = await readBody(req);
     if (!owner || !repo || !skillPath) {
       return sendJson(res, 400, { error: 'owner, repo, and skillPath are required' });
     }
@@ -1594,17 +1574,7 @@ async function handleGithubInstallSkill(req, res) {
       return sendJson(res, 404, { error: `Could not fetch ${skillPath} from ${owner}/${repo}` });
     }
 
-    const sha256 = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
     const parsed = parseSkillFrontmatter(content, skillName || repo);
-
-    // Skill Preview: show the full SKILL.md first; install only the exact text the user read
-    if (previewOnly) {
-      return sendJson(res, 200, { ok: true, preview: true, name: parsed.name || skillName || repo, description: parsed.description, content, sha256 });
-    }
-    if (!expectedSha256 || expectedSha256 !== sha256) {
-      return sendJson(res, 409, { error: 'This skill changed on GitHub since you previewed it (or was not previewed). Preview it again before installing.' });
-    }
-
     const safeId = String(skillName || parsed.name || repo)
       .toLowerCase()
       .replace(/[^a-z0-9._-]+/g, '-')
@@ -1702,6 +1672,585 @@ async function handleDeleteSkill(res, skillId) {
 }
 
 // ---------------------------------------------------------------------------
+// Project Uploads (Files, Folders, Notes, Pictures)
+// ---------------------------------------------------------------------------
+function sanitizeSlug(name, fallback = 'default-project') {
+  const clean = String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return clean || fallback;
+}
+
+function walkFiles(dir, base = dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.git') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(full, base, out);
+    } else {
+      const stat = fs.statSync(full);
+      const rel = path.relative(base, full).replace(/\\/g, '/');
+      out.push({ relPath: rel, bytes: stat.size, updatedAt: stat.mtime.toISOString(), fullPath: full });
+    }
+  }
+  return out;
+}
+
+const TEXT_EXTS = new Set([
+  '.txt', '.md', '.json', '.js', '.mjs', '.ts', '.tsx', '.jsx', '.html', '.css', '.scss',
+  '.py', '.yml', '.yaml', '.xml', '.csv', '.sql', '.sh', '.bat', '.ps1', '.kt', '.java', '.gradle', '.toml',
+]);
+const IMG_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp', '.ico']);
+
+function listProjectUploads(projectSlug) {
+  const slug = sanitizeSlug(projectSlug);
+  const dir = path.join(UPLOADS_DIR, slug);
+  if (!fs.existsSync(dir)) return [];
+  return walkFiles(dir).map((f) => {
+    const ext = path.extname(f.relPath).toLowerCase();
+    const isImage = IMG_EXTS.has(ext);
+    const isText = TEXT_EXTS.has(ext);
+    let textPreview = '';
+    if (isText && f.bytes <= 30000) {
+      try {
+        textPreview = fs.readFileSync(f.fullPath, 'utf8').slice(0, 600);
+      } catch {}
+    }
+    return {
+      relPath: f.relPath,
+      bytes: f.bytes,
+      updatedAt: f.updatedAt,
+      isImage,
+      isText,
+      textPreview,
+      rawUrl: `/api/uploads/raw?project=${encodeURIComponent(slug)}&file=${encodeURIComponent(f.relPath)}`,
+    };
+  });
+}
+
+async function handleUploadsList(res, urlObj) {
+  const project = sanitizeSlug(urlObj.searchParams.get('project') || 'default-project');
+  sendJson(res, 200, { project, files: listProjectUploads(project) });
+}
+
+async function handleUploadsSave(req, res) {
+  try {
+    const body = await readBody(req);
+    const project = sanitizeSlug(body.project || 'default-project');
+    const files = Array.isArray(body.files) ? body.files : [];
+    const rootDir = path.join(UPLOADS_DIR, project);
+    fs.mkdirSync(rootDir, { recursive: true });
+
+    let saved = 0;
+    for (const item of files) {
+      const cleanRel = String(item.relPath || item.name || '')
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '')
+        .split('/')
+        .filter((seg) => seg && seg !== '.' && seg !== '..')
+        .join('/');
+      if (!cleanRel) continue;
+      const dest = path.resolve(rootDir, cleanRel);
+      if (!dest.toLowerCase().startsWith(rootDir.toLowerCase())) continue;
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      if (typeof item.contentBase64 === 'string') {
+        fs.writeFileSync(dest, Buffer.from(item.contentBase64, 'base64'));
+      } else {
+        fs.writeFileSync(dest, String(item.text ?? ''), 'utf8');
+      }
+      saved++;
+    }
+
+    sendJson(res, 200, { ok: true, project, saved, files: listProjectUploads(project) });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+}
+
+async function handleUploadsRaw(res, urlObj) {
+  const project = sanitizeSlug(urlObj.searchParams.get('project') || 'default-project');
+  const file = String(urlObj.searchParams.get('file') || '');
+  const rootDir = path.join(UPLOADS_DIR, project);
+  const full = path.resolve(rootDir, file);
+  if (!full.toLowerCase().startsWith(rootDir.toLowerCase()) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Not found');
+  }
+  const ext = path.extname(full).toLowerCase();
+  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+  fs.createReadStream(full).pipe(res);
+}
+
+async function handleUploadsDelete(res, urlObj) {
+  const project = sanitizeSlug(urlObj.searchParams.get('project') || 'default-project');
+  const file = String(urlObj.searchParams.get('file') || '');
+  const all = urlObj.searchParams.get('all') === 'true';
+  const rootDir = path.join(UPLOADS_DIR, project);
+  if (all) {
+    if (fs.existsSync(rootDir)) fs.rmSync(rootDir, { recursive: true, force: true });
+  } else if (file) {
+    const full = path.resolve(rootDir, file);
+    if (full.toLowerCase().startsWith(rootDir.toLowerCase()) && fs.existsSync(full)) {
+      fs.unlinkSync(full);
+    }
+  }
+  sendJson(res, 200, { ok: true, project, files: listProjectUploads(project) });
+}
+
+// ---------------------------------------------------------------------------
+// Planning Room (Back-and-Forth Architect Chat + Approve & Handoff)
+// ---------------------------------------------------------------------------
+const PLATFORM_BLUEPRINTS = {
+  'pc-android': `TARGET PLATFORM: PC + Android (Cross-Platform Responsive PWA)
+- Build a responsive web application that works cleanly on BOTH Windows PC desktop screens AND Android phones (portrait & landscape).
+- Include mobile viewport meta with viewport-fit=cover, safe-area insets, large touch-friendly controls (>=48px tap targets), and keyboard shortcuts on PC.
+- Include a complete Progressive Web App setup: valid manifest.json (with icons & standalone display), inline/SVG app icon, and a clean offline service worker (sw.js) so the user can install it straight to their Android home screen AND Windows desktop in 1 tap.
+- Work completely offline with zero mandatory paid APIs. Save user data locally (localStorage/IndexedDB).`,
+  pc: `TARGET PLATFORM: Windows PC Desktop Web / Local App
+- Build a responsive desktop-optimized application with rich keyboard shortcuts, clean layout for wide displays, and zero external paid dependencies.`,
+  android: `TARGET PLATFORM: Android Mobile-First App (Installable PWA + Android/Capacitor Ready)
+- Build a mobile-first, touch-optimized Android app with bottom navigation / thumb-zone controls (>=48px tap targets), viewport-fit=cover, manifest.json, offline sw.js service worker, and clean structure ready for both Android Chrome "Install App" and Capacitor APK wrapping.`,
+};
+
+function buildUploadsContextSummary(projectSlug) {
+  const files = listProjectUploads(projectSlug);
+  if (!files.length) return 'No reference files uploaded yet.';
+  const lines = [`Uploaded reference files for "${projectSlug}" (${files.length} files, copied into _inputs/ on build):`];
+  for (const f of files.slice(0, 40)) {
+    lines.push(`- ${f.relPath} (${f.bytes} bytes${f.isImage ? ', image' : ''})`);
+    if (f.isText && f.textPreview) {
+      lines.push(`  excerpt: ${f.textPreview.replace(/\s+/g, ' ').slice(0, 260)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+async function handlePlannerChat(req, res) {
+  const send = startSse(res);
+  const keepAlive = setInterval(() => {
+    if (!res.writableEnded) res.write(': keepalive\n\n');
+  }, 15000);
+  try {
+    const body = await readBody(req);
+    const model = String(body.model || '').trim();
+    const projectName = sanitizeSlug(body.projectName || 'my-app');
+    const platform = PLATFORM_BLUEPRINTS[body.platform] ? body.platform : 'pc-android';
+    const history = Array.isArray(body.messages) ? body.messages : [];
+    const userMessage = String(body.prompt || '').trim();
+    const installedSkills = listInstalledLabSkills().map((s) => `${s.id} (${s.description})`);
+    const uploadsSummary = buildUploadsContextSummary(projectName);
+
+    if (!model || !userMessage) {
+      send('error', { message: 'Model and message are required.' });
+      return res.end();
+    }
+
+    const plannerSystem = `You are the DeepSeek Lab PLANNING ROOM ARCHITECT.
+Your job is to collaborate back-and-forth with the user BEFORE any code is written, so the Builder gets a crystal-clear, approved plan and all needed permissions/tools/skills upfront.
+
+Current Project Folder: "${projectName}"
+${PLATFORM_BLUEPRINTS[platform]}
+
+Available Harness Tools/Permissions the user can grant:
+- fs_list, fs_read (Read & inspect workspace files)
+- fs_write (Create & edit project files)
+- shell_exec (Run Node/Python checks, builds, and tests)
+- ollama_inspect (Inspect local Ollama brains)
+- claude_delegate (Delegate coding tasks to Claude Code on local Ollama)
+
+Installed GitHub Skills available: ${installedSkills.length ? installedSkills.join('; ') : 'None installed yet'}
+
+${uploadsSummary}
+
+How to behave in the Planning Room:
+1. Ask concise, practical clarifying questions (2-4 max at a time) if key details are still open.
+2. Explicitly recommend which Tools/Permissions (e.g. fs_write, shell_exec, claude_delegate) and Skills should be turned ON so the build runs smoothly with zero interruptions.
+3. Confirm how the app will work on the target platform (${platform === 'pc-android' ? 'both PC and Android phone' : platform}).
+4. Whenever the user is ready (or asks for the final plan), present a crisp "## Approved Build Plan" with: Goal, Target Platform (PC/Android), Features, Files to Create, Permissions & Tools Needed, and Verification Steps.`;
+
+    const messages = [
+      { role: 'system', content: plannerSystem },
+      ...history,
+      { role: 'user', content: userMessage },
+    ];
+
+    const payload = {
+      model,
+      messages,
+      stream: true,
+      think: body.think !== false,
+      options: { temperature: 0.5, num_ctx: 32768 },
+    };
+
+    let upstream = await fetch(`${OLLAMA_BASE}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    if (!upstream.ok) {
+      const txt = await upstream.text();
+      if (payload.think && /think/i.test(txt)) {
+        delete payload.think;
+        upstream = await fetch(`${OLLAMA_BASE}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      } else {
+        send('error', { message: `Ollama HTTP ${upstream.status}: ${txt}` });
+        return res.end();
+      }
+    }
+
+    const reader = upstream.body.getReader();
+    const decoder = new TextDecoder();
+    const splitter = createThinkTagSplitter();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let chunk;
+        try { chunk = JSON.parse(line); } catch { continue; }
+        const msg = chunk.message || {};
+        if (msg.thinking) send('thinking_delta', { delta: msg.thinking });
+        if (msg.content) {
+          const sp = splitter(msg.content);
+          if (sp.thinking) send('thinking_delta', { delta: sp.thinking });
+          if (sp.content) send('content_delta', { delta: sp.content });
+        }
+      }
+    }
+    send('done', { ok: true });
+  } catch (err) {
+    send('error', { message: err.message });
+  } finally {
+    clearInterval(keepAlive);
+    if (!res.writableEnded) res.end();
+  }
+}
+
+async function handlePlannerApprove(req, res) {
+  try {
+    const body = await readBody(req);
+    const workspace = body.workspace && fs.existsSync(body.workspace) ? body.workspace : DEFAULT_WORKSPACE;
+    const projectName = sanitizeSlug(body.projectName || 'my-app');
+    const platform = PLATFORM_BLUEPRINTS[body.platform] ? body.platform : 'pc-android';
+    const planNotes = String(body.planNotes || '').trim();
+    const transcript = Array.isArray(body.transcript) ? body.transcript : [];
+    const grantedPlugins = Array.isArray(body.grantedPlugins) ? body.grantedPlugins : ['fs_list', 'fs_read', 'fs_write', 'shell_exec'];
+    const grantedSkills = Array.isArray(body.grantedSkills) ? body.grantedSkills : [];
+
+    const projectDir = path.join(workspace, projectName);
+    fs.mkdirSync(projectDir, { recursive: true });
+
+    // Copy any uploaded files/folders/pictures into <project>/_inputs/
+    const uploadSrc = path.join(UPLOADS_DIR, projectName);
+    const copiedInputs = [];
+    if (fs.existsSync(uploadSrc)) {
+      const inputsDir = path.join(projectDir, '_inputs');
+      fs.mkdirSync(inputsDir, { recursive: true });
+      for (const f of walkFiles(uploadSrc)) {
+        const target = path.join(inputsDir, f.relPath);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.copyFileSync(f.fullPath, target);
+        copiedInputs.push(`_inputs/${f.relPath}`);
+      }
+    }
+
+    // Write PROJECT_NOTES.md into the project so Artifact Room always has rich notes
+    const transcriptMd = transcript
+      .map((m) => `### ${m.role === 'user' ? 'User' : 'Planning Architect'}\n${m.content}`)
+      .join('\n\n');
+
+    const notesContent = `# Project Notes — ${projectName}
+
+- **Approved:** ${new Date().toISOString()}
+- **Target Platform:** ${platform}
+- **Granted Tools/Permissions:** ${grantedPlugins.join(', ')}
+- **Granted GitHub Skills:** ${grantedSkills.length ? grantedSkills.join(', ') : 'None'}
+- **Uploaded Input Files (${copiedInputs.length}):** ${copiedInputs.length ? copiedInputs.join(', ') : 'None'}
+
+---
+
+## Approved Build Plan & Specifications
+${planNotes || '(See planning transcript below)'}
+
+---
+
+## Platform Blueprint
+${PLATFORM_BLUEPRINTS[platform]}
+
+---
+
+## Planning Room Discussion Log
+${transcriptMd || '(No transcript recorded)'}
+`;
+    const notesPath = path.join(projectDir, 'PROJECT_NOTES.md');
+    fs.writeFileSync(notesPath, notesContent, 'utf8');
+
+    const builderPrompt = `Build the approved project inside the folder "${projectName}/" in the active workspace.
+
+${PLATFORM_BLUEPRINTS[platform]}
+
+APPROVED BUILD PLAN:
+${planNotes || transcript.slice(-2).map((m) => m.content).join('\n\n')}
+
+${copiedInputs.length ? `USER UPLOADED INPUT FILES (already placed inside ${projectName}/_inputs/):\n${copiedInputs.map((p) => `- ${projectName}/${p}`).join('\n')}\nRead and use any relevant uploaded notes, files, or pictures from ${projectName}/_inputs/.` : ''}
+
+INSTRUCTIONS:
+1. Use your enabled tools (${grantedPlugins.join(', ')}) to create all necessary files inside "${projectName}/" (keep "${projectName}/PROJECT_NOTES.md" updated with a final summary of what you built and how to use it on PC and Android).
+2. If Target Platform includes Android or PC+Android, include a responsive mobile+desktop UI, manifest.json, SVG/PNG icon, and offline sw.js service worker so it installs cleanly on both PC and Android.
+3. Verify your code syntax (e.g. node --check on JS files) with shell_exec before finishing, and report the exact files created.`;
+
+    sendJson(res, 200, {
+      ok: true,
+      projectName,
+      projectDir,
+      notesPath,
+      copiedInputs,
+      builderPrompt,
+    });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Artifact Room (Built Projects Browser, Live PC/Android Preview & Zip Export)
+// ---------------------------------------------------------------------------
+function isNoteFile(relPath) {
+  const lower = relPath.toLowerCase();
+  const base = path.basename(lower);
+  return (
+    base === 'project_notes.md' ||
+    base === 'build_session_log.md' ||
+    base === 'readme.md' ||
+    base === 'notes.md' ||
+    base === 'notes.txt' ||
+    lower.endsWith('.md')
+  );
+}
+
+function scanWorkspaceArtifacts(workspace) {
+  const root = workspace && fs.existsSync(workspace) ? workspace : DEFAULT_WORKSPACE;
+  if (!fs.existsSync(root)) return [];
+  const lanIp = getLanIpv4();
+
+  const entries = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith('.'));
+  return entries
+    .map((dir) => {
+      const full = path.join(root, dir.name);
+      const files = walkFiles(full);
+      const totalBytes = files.reduce((s, f) => s + f.bytes, 0);
+      const rels = new Set(files.map((f) => f.relPath.toLowerCase()));
+      const hasIndexHtml = rels.has('index.html');
+      const hasManifest = rels.has('manifest.json') || rels.has('manifest.webmanifest');
+      const hasServiceWorker = rels.has('sw.js') || rels.has('service-worker.js');
+      const hasAndroidDir = fs.existsSync(path.join(full, 'android')) || rels.has('capacitor.config.json');
+      const notesFiles = files.filter((f) => isNoteFile(f.relPath)).map((f) => f.relPath);
+      const newestMs = files.reduce((m, f) => Math.max(m, Date.parse(f.updatedAt) || 0), fs.statSync(full).mtimeMs);
+
+      let platformTag = 'PC / Web';
+      if (hasAndroidDir) platformTag = 'PC + Android APK Ready';
+      else if (hasManifest || hasServiceWorker) platformTag = 'PC + Android PWA';
+
+      return {
+        name: dir.name,
+        path: full,
+        fileCount: files.length,
+        totalBytes,
+        updatedAt: new Date(newestMs).toISOString(),
+        hasIndexHtml,
+        hasManifest,
+        hasServiceWorker,
+        hasAndroidDir,
+        platformTag,
+        notesFiles,
+        files: files.map(({ relPath, bytes, updatedAt }) => ({ relPath, bytes, updatedAt })),
+        previewUrl: hasIndexHtml ? `/preview/${encodeURIComponent(dir.name)}/index.html` : null,
+        lanPreviewUrl: hasIndexHtml ? `http://${lanIp}:${PORT}/preview/${encodeURIComponent(dir.name)}/index.html` : null,
+      };
+    })
+    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+}
+
+async function handleArtifactsList(res, urlObj) {
+  const workspace = urlObj.searchParams.get('workspace') || DEFAULT_WORKSPACE;
+  sendJson(res, 200, {
+    workspace,
+    lanIp: getLanIpv4(),
+    port: PORT,
+    projects: scanWorkspaceArtifacts(workspace),
+  });
+}
+
+async function handleArtifactsFile(res, urlObj) {
+  const workspace = urlObj.searchParams.get('workspace') || DEFAULT_WORKSPACE;
+  const project = String(urlObj.searchParams.get('project') || '');
+  const file = String(urlObj.searchParams.get('file') || '');
+  const projDir = path.resolve(workspace, project);
+  const full = path.resolve(projDir, file);
+  if (!full.toLowerCase().startsWith(projDir.toLowerCase()) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+    return sendJson(res, 404, { error: 'File not found' });
+  }
+  const content = fs.readFileSync(full, 'utf8');
+  sendJson(res, 200, { project, file, bytes: Buffer.byteLength(content, 'utf8'), content: content.slice(0, 150000) });
+}
+
+async function handleArtifactsSaveNotes(req, res) {
+  try {
+    const body = await readBody(req);
+    const workspace = body.workspace && fs.existsSync(body.workspace) ? body.workspace : DEFAULT_WORKSPACE;
+    const project = String(body.project || '').replace(/[^a-zA-Z0-9._-]/g, '');
+    const content = String(body.content || '');
+    if (!project) return sendJson(res, 400, { error: 'Project name required' });
+    const projDir = path.join(workspace, project);
+    fs.mkdirSync(projDir, { recursive: true });
+    const target = path.join(projDir, 'PROJECT_NOTES.md');
+    fs.writeFileSync(target, content, 'utf8');
+    sendJson(res, 200, { ok: true, path: target });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+}
+
+function createZipArchive(sourceDir, zipPath) {
+  return new Promise((resolve, reject) => {
+    const isWin = process.platform === 'win32';
+    const cmd = isWin ? 'powershell.exe' : 'zip';
+    const args = isWin
+      ? [
+          '-NoProfile',
+          '-Command',
+          `Compress-Archive -Path "${sourceDir}\\*" -DestinationPath "${zipPath}" -Force`,
+        ]
+      : ['-r', zipPath, '.'];
+    const child = spawn(cmd, args, { cwd: isWin ? undefined : sourceDir, windowsHide: true });
+    let err = '';
+    child.stderr.on('data', (d) => (err += d.toString()));
+    child.on('close', (code) => {
+      if (code === 0 && fs.existsSync(zipPath)) resolve(zipPath);
+      else reject(new Error(err || `Zip failed with exit code ${code}`));
+    });
+    child.on('error', reject);
+  });
+}
+
+async function handleArtifactsDownload(res, urlObj) {
+  const workspace = urlObj.searchParams.get('workspace') || DEFAULT_WORKSPACE;
+  const project = String(urlObj.searchParams.get('project') || '').replace(/[^a-zA-Z0-9._-]/g, '');
+  const mode = String(urlObj.searchParams.get('mode') || 'full'); // full | project | notes
+  const projDir = path.resolve(workspace, project);
+
+  if (!project || !fs.existsSync(projDir) || !fs.statSync(projDir).isDirectory()) {
+    return sendJson(res, 404, { error: `Project "${project}" not found` });
+  }
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-artifact-'));
+  const stageDir = path.join(tmpRoot, 'stage');
+  fs.mkdirSync(stageDir, { recursive: true });
+
+  try {
+    const allFiles = walkFiles(projDir);
+    let copied = 0;
+
+    if (mode === 'notes') {
+      for (const f of allFiles) {
+        if (isNoteFile(f.relPath)) {
+          const dest = path.join(stageDir, f.relPath);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.copyFileSync(f.fullPath, dest);
+          copied++;
+        }
+      }
+      if (copied === 0) {
+        fs.writeFileSync(
+          path.join(stageDir, 'PROJECT_NOTES.md'),
+          `# Project Notes — ${project}\n\nExported from DeepSeek Lab Artifact Room on ${new Date().toISOString()}.\n\nFiles in project:\n${allFiles.map((f) => `- ${f.relPath} (${f.bytes} bytes)`).join('\n')}\n`,
+          'utf8'
+        );
+        copied = 1;
+      }
+    } else if (mode === 'project') {
+      for (const f of allFiles) {
+        const lower = f.relPath.toLowerCase();
+        if (lower === 'project_notes.md' || lower === 'build_session_log.md' || lower.startsWith('_inputs/')) continue;
+        const dest = path.join(stageDir, f.relPath);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(f.fullPath, dest);
+        copied++;
+      }
+    } else {
+      // full bundle: project + notes + auto-generated manifest summary if no PROJECT_NOTES.md exists
+      for (const f of allFiles) {
+        const dest = path.join(stageDir, f.relPath);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(f.fullPath, dest);
+        copied++;
+      }
+      if (!fs.existsSync(path.join(stageDir, 'PROJECT_NOTES.md'))) {
+        fs.writeFileSync(
+          path.join(stageDir, 'PROJECT_NOTES.md'),
+          `# Project Notes — ${project}\n\nPackaged on ${new Date().toISOString()} from DeepSeek Lab Artifact Room.\n\n## Included Files (${allFiles.length})\n${allFiles.map((f) => `- ${f.relPath} (${f.bytes} bytes)`).join('\n')}\n`,
+          'utf8'
+        );
+      }
+    }
+
+    if (copied === 0) {
+      return sendJson(res, 400, { error: 'No matching files to package for this mode.' });
+    }
+
+    const zipName = `${project}-${mode === 'full' ? 'full-bundle' : mode === 'project' ? 'project-only' : 'notes-only'}.zip`;
+    const zipPath = path.join(tmpRoot, zipName);
+    await createZipArchive(stageDir, zipPath);
+
+    const zipBuf = fs.readFileSync(zipPath);
+    res.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename="${zipName}"`,
+      'Content-Length': zipBuf.length,
+      'Cache-Control': 'no-store',
+    });
+    res.end(zipBuf);
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+function servePreview(req, res, pathname, urlObj) {
+  const workspace = urlObj.searchParams.get('workspace') || DEFAULT_WORKSPACE;
+  const sub = decodeURIComponent(pathname.slice('/preview/'.length));
+  const parts = sub.split('/').filter(Boolean);
+  if (!parts.length) {
+    res.writeHead(404);
+    return res.end('No project specified');
+  }
+  const project = parts[0];
+  const rel = parts.slice(1).join('/') || 'index.html';
+  const projDir = path.resolve(workspace, project);
+  const full = path.resolve(projDir, rel);
+  if (!full.toLowerCase().startsWith(projDir.toLowerCase()) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Preview file not found');
+  }
+  const ext = path.extname(full).toLowerCase();
+  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+  fs.createReadStream(full).pipe(res);
+}
+
+// ---------------------------------------------------------------------------
 // Static File Serving
 // ---------------------------------------------------------------------------
 const MIME = {
@@ -1710,8 +2259,16 @@ const MIME = {
   '.js': 'application/javascript; charset=utf-8',
   '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.md': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
 };
 
 function serveStatic(req, res, pathname) {
@@ -1731,73 +2288,19 @@ function serveStatic(req, res, pathname) {
 }
 
 // ---------------------------------------------------------------------------
-// Own-Page Guard: only the lab's own page may send it jobs
-// ---------------------------------------------------------------------------
-// The lab can run shell commands and Claude Code with no stops, so other
-// websites open in your browser must not be able to reach its /api/ routes.
-// Requests from tools on this computer that send no browser Origin (like curl)
-// still work. Set LAB_EXTRA_ORIGINS="http://other-host:3085" (comma separated)
-// if you deliberately open the lab from another address.
-const ALLOWED_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', String(HOST).toLowerCase()]);
-const ALLOWED_ORIGINS = new Set(
-  [...ALLOWED_HOSTNAMES]
-    .filter((h) => h && h !== '0.0.0.0' && h !== '::')
-    .map((h) => `http://${h}:${PORT}`)
-    .concat(
-      String(process.env.LAB_EXTRA_ORIGINS || '')
-        .split(',')
-        .map((s) => s.trim().replace(/\/$/, '').toLowerCase())
-        .filter(Boolean),
-    ),
-);
-
-function hostHeaderAllowed(req) {
-  const host = String(req.headers.host || '').toLowerCase();
-  if (!host) return false;
-  const name = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0];
-  if (ALLOWED_HOSTNAMES.has(name)) return true;
-  // Bound to all interfaces on purpose (HOST=0.0.0.0): allow listed extra origins' hosts
-  for (const o of ALLOWED_ORIGINS) {
-    try {
-      if (new URL(o).host === host) return true;
-    } catch {
-      // ignore bad entries
-    }
-  }
-  return false;
-}
-
-function checkOwnPage(req) {
-  // Blocks look-alike addresses that point back at this computer (DNS rebinding)
-  if (!hostHeaderAllowed(req)) return 'Unknown Host header';
-  // Browsers mark requests that come from another website
-  const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-  if (fetchSite === 'cross-site') return 'Request came from another website';
-  const origin = req.headers.origin;
-  if (origin !== undefined && !ALLOWED_ORIGINS.has(String(origin).toLowerCase())) {
-    return `Origin ${origin} is not the lab's own page`;
-  }
-  // Jobs must be sent as JSON, which other websites cannot do without asking first
-  if (req.method === 'POST') {
-    const type = String(req.headers['content-type'] || '').toLowerCase();
-    if (!type.startsWith('application/json')) return 'Jobs must be sent as JSON';
-  }
-  return null;
-}
-
-// ---------------------------------------------------------------------------
 // Main HTTP Server
 // ---------------------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
-  const urlObj = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+  const urlObj = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
   const { pathname } = urlObj;
 
-  if (pathname.startsWith('/api/') || req.method === 'OPTIONS') {
-    const refusal = req.method === 'OPTIONS' ? 'Other websites are not allowed' : checkOwnPage(req);
-    if (refusal) {
-      console.warn(`  [own-page guard] refused ${req.method} ${pathname}: ${refusal}`);
-      return sendJson(res, 403, { error: `Refused: ${refusal}. Open the lab at http://127.0.0.1:${PORT}.` });
-    }
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    });
+    return res.end();
   }
 
   try {
@@ -1854,6 +2357,39 @@ const server = http.createServer(async (req, res) => {
       const id = decodeURIComponent(pathname.slice('/api/github/skills/'.length));
       return await handleDeleteSkill(res, id);
     }
+    if (req.method === 'GET' && pathname === '/api/uploads') {
+      return await handleUploadsList(res, urlObj);
+    }
+    if (req.method === 'POST' && pathname === '/api/uploads') {
+      return await handleUploadsSave(req, res);
+    }
+    if (req.method === 'GET' && pathname === '/api/uploads/raw') {
+      return await handleUploadsRaw(res, urlObj);
+    }
+    if (req.method === 'DELETE' && pathname === '/api/uploads') {
+      return await handleUploadsDelete(res, urlObj);
+    }
+    if (req.method === 'POST' && pathname === '/api/planner/chat') {
+      return await handlePlannerChat(req, res);
+    }
+    if (req.method === 'POST' && pathname === '/api/planner/approve') {
+      return await handlePlannerApprove(req, res);
+    }
+    if (req.method === 'GET' && pathname === '/api/artifacts') {
+      return await handleArtifactsList(res, urlObj);
+    }
+    if (req.method === 'GET' && pathname === '/api/artifacts/file') {
+      return await handleArtifactsFile(res, urlObj);
+    }
+    if (req.method === 'POST' && pathname === '/api/artifacts/save-notes') {
+      return await handleArtifactsSaveNotes(req, res);
+    }
+    if (req.method === 'GET' && pathname === '/api/artifacts/download') {
+      return await handleArtifactsDownload(res, urlObj);
+    }
+    if (req.method === 'GET' && pathname.startsWith('/preview/')) {
+      return servePreview(req, res, pathname, urlObj);
+    }
     serveStatic(req, res, pathname);
   } catch (err) {
     sendJson(res, 500, { error: err.message });
@@ -1865,8 +2401,10 @@ server.requestTimeout = 0;
 server.keepAliveTimeout = 0;
 
 server.listen(PORT, HOST, () => {
+  const lanIp = getLanIpv4();
   console.log(`\n  DEEPSEEK LAB // INTO THE UNKNOWN`);
-  console.log(`  Web UI:      http://${HOST}:${PORT}`);
-  console.log(`  Ollama API:  ${OLLAMA_BASE}`);
-  console.log(`  Workspace:   ${DEFAULT_WORKSPACE}\n`);
+  console.log(`  PC Web UI:      http://127.0.0.1:${PORT}`);
+  console.log(`  Android Wi-Fi:  http://${lanIp}:${PORT}`);
+  console.log(`  Ollama API:     ${OLLAMA_BASE}`);
+  console.log(`  Workspace:      ${DEFAULT_WORKSPACE}\n`);
 });

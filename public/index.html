@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DeepSeek Lab — Into the Unknown</title>
+  <link rel="icon" href="/deepseek-lab.ico" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -39,20 +40,26 @@
     </div>
 
     <nav class="nav-tabs" role="tablist">
+      <button class="nav-tab" data-tab="planner" role="tab" aria-selected="false">
+        <span class="tab-dot"></span>Planning Room
+      </button>
       <button class="nav-tab active" data-tab="lab" role="tab" aria-selected="true">
         <span class="tab-dot"></span>Agent Lab
       </button>
+      <button class="nav-tab" data-tab="artifacts" role="tab" aria-selected="false">
+        <span class="tab-dot"></span>Artifact Room
+      </button>
       <button class="nav-tab" data-tab="brains" role="tab" aria-selected="false">
-        <span class="tab-dot"></span>Brain Puller
+        <span class="tab-dot"></span>Brains
       </button>
       <button class="nav-tab" data-tab="claude" role="tab" aria-selected="false">
-        <span class="tab-dot"></span>Claude Code Bridge
+        <span class="tab-dot"></span>Claude Bridge
       </button>
       <button class="nav-tab" data-tab="github" role="tab" aria-selected="false">
-        <span class="tab-dot"></span>GitHub Plugins
+        <span class="tab-dot"></span>GitHub
       </button>
       <button class="nav-tab" data-tab="blueprint" role="tab" aria-selected="false">
-        <span class="tab-dot"></span>How It Works
+        <span class="tab-dot"></span>Guide
       </button>
     </nav>
 
@@ -73,6 +80,154 @@
   </header>
 
   <main class="shell">
+    <!-- ================================================================ -->
+    <!-- VIEW 0: PLANNING ROOM (Back-and-Forth Plan, Uploads & Handoff)   -->
+    <!-- ================================================================ -->
+    <section class="view" id="view-planner">
+      <div class="planner-grid">
+        <!-- Left: Project Setup, Target Platform (PC+Android) & File/Folder/Photo Uploads -->
+        <aside class="panel pad">
+          <div class="section-head">
+            <h3>1. Project &amp; Platform</h3>
+            <span class="badge badge-emerald" id="platformReadyBadge">PC + Android</span>
+          </div>
+
+          <div class="control-group" style="margin-bottom:10px;">
+            <label for="planProjectName">Project Folder Name</label>
+            <input type="text" id="planProjectName" class="mono-input" value="my-app" placeholder="e.g. recipe-helper" />
+          </div>
+
+          <div class="control-group" style="margin-bottom:12px;">
+            <label for="planPlatformSelect">Build Target (PC &amp; Android)</label>
+            <select id="planPlatformSelect" class="select-input">
+              <option value="pc-android" selected>PC + Android Phone (Responsive Installable PWA)</option>
+              <option value="android">Android Mobile-First (PWA + APK/Capacitor Ready)</option>
+              <option value="pc">Windows PC Desktop Web / Local App</option>
+            </select>
+          </div>
+
+          <div class="platform-status-box" id="platformStatusBox">
+            <div class="mono" style="font-size:11px;color:#6EE7B7;">✓ PC + Android PWA Ready</div>
+            <div class="hint" id="platformToolsHint">Checking local PC/Android tools…</div>
+          </div>
+
+          <div class="section-head" style="margin-top:16px;">
+            <h3>2. Upload Project Inputs</h3>
+            <span class="badge badge-cyan" id="uploadCountBadge">0 files</span>
+          </div>
+          <p class="hint" style="margin:0 0 8px;">Give the builder your folders, files, notes, or pictures — they are automatically copied into <code>_inputs/</code> when you launch.</p>
+
+          <div class="dropzone" id="uploadDropzone">
+            <strong>Drop files or pictures here</strong>
+            <span>or choose files, an entire folder, or paste a quick note</span>
+            <div class="action-row" style="justify-content:center;margin-top:8px;">
+              <label class="mini-btn upload-pick-btn">
+                + Files / Photos
+                <input type="file" id="fileUploadInput" multiple hidden />
+              </label>
+              <label class="mini-btn upload-pick-btn">
+                + Folder
+                <input type="file" id="folderUploadInput" webkitdirectory directory multiple hidden />
+              </label>
+              <button type="button" class="mini-btn" id="quickNoteBtn">+ Paste Note</button>
+            </div>
+          </div>
+
+          <div id="quickNoteDrawer" class="sys-prompt-drawer hidden" style="margin-top:8px;border:1px solid var(--border);border-radius:8px;">
+            <input type="text" id="quickNoteName" class="mono-input" value="my-notes.md" placeholder="Note filename (e.g. ideas.md)" style="margin-bottom:6px;" />
+            <textarea id="quickNoteBody" rows="3" placeholder="Paste your notes, requirements, or ideas here…"></textarea>
+            <div class="action-row" style="margin-top:6px;justify-content:flex-end;">
+              <button type="button" class="mini-btn" id="cancelQuickNoteBtn">Cancel</button>
+              <button type="button" class="mini-btn" id="saveQuickNoteBtn" style="border-color:var(--cyan);color:#fff;">Save Note</button>
+            </div>
+          </div>
+
+          <div id="uploadsList" class="uploads-list">
+            <div class="empty-mini">No reference files uploaded for this project yet.</div>
+          </div>
+        </aside>
+
+        <!-- Center: Back-and-Forth Planning Architect Chat -->
+        <div class="panel stage-center">
+          <div class="brain-bar">
+            <div class="control-group grow">
+              <label for="plannerModelSelect">Planning Architect Brain (Local Ollama)</label>
+              <select id="plannerModelSelect" class="select-input"></select>
+            </div>
+            <button class="mini-btn" id="plannerAskPlanBtn">Draft Final Plan</button>
+            <button class="mini-btn" id="plannerClearBtn">Reset Chat</button>
+          </div>
+
+          <div class="chat-stream" id="plannerStream">
+            <div class="hero-empty" id="plannerHero">
+              <div class="hero-eyebrow">PLANNING ROOM // DECIDE BEFORE BUILDING</div>
+              <h1>Design Your Exact Build First.</h1>
+              <p>
+                Tell me what you want to build for your <strong>PC and/or Android phone</strong>. We'll go back and forth on features, ask any clarifying questions, inspect your uploaded files/pictures, and agree on the exact tools, permissions, and skills needed — then hand the approved plan straight to the Builder with one click.
+              </p>
+              <div class="starter-grid">
+                <button class="starter-card plan-starter" data-prompt="I want to build an app that works on both my Windows PC and my Android phone. Let's figure out the exact features, layout, and what permissions/tools you need before building.">
+                  <span class="starter-tag">PC + ANDROID</span>
+                  <strong>Plan a Cross-Platform App</strong>
+                  <span>Interactive Q&amp;A to lock in features &amp; permissions</span>
+                </button>
+                <button class="starter-card plan-starter" data-prompt="Look at the files and notes I uploaded for this project, ask me any questions you have, and propose a step-by-step build plan plus the exact permissions and skills needed.">
+                  <span class="starter-tag">FROM UPLOADS</span>
+                  <strong>Plan From My Uploaded Files</strong>
+                  <span>Reviews your uploaded folders, pictures &amp; notes</span>
+                </button>
+                <button class="starter-card plan-starter" data-prompt="Let's design a clean, offline-first personal tool with custom settings, sounds, and mobile touch controls. Ask me 3 quick questions to nail down the exact spec.">
+                  <span class="starter-tag">CUSTOM TOOL</span>
+                  <strong>Interactive 3-Question Spec</strong>
+                  <span>Fast back-and-forth before writing a single line</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <form class="composer" id="plannerForm">
+            <textarea id="plannerPromptInput" rows="2" placeholder="Describe what you want to build, answer the planner's questions, or ask what tools/skills are needed…"></textarea>
+            <div class="composer-actions">
+              <span class="mono muted" id="plannerStatusText">Ready in Planning Room</span>
+              <div class="composer-buttons">
+                <button type="button" class="btn btn-ghost hidden" id="plannerStopBtn">Stop</button>
+                <button type="submit" class="btn btn-primary" id="plannerSendBtn">Discuss Plan <span class="kbd">↵</span></button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Right: Build Contract, Grant Permissions & Launch Builder -->
+        <aside class="panel pad">
+          <div class="section-head">
+            <h3>3. Grant Tools &amp; Launch</h3>
+            <button class="mini-btn" id="plannerOpenPermsBtn">Full Drawer</button>
+          </div>
+          <p class="hint" style="margin:0 0 10px;">Choose which tools and privileges to grant for this build so it runs smoothly from start to finish with zero shutdowns.</p>
+
+          <div class="grant-box">
+            <label class="grant-check"><input type="checkbox" data-grant="fs_list" checked /><span><code>fs_list</code> / <code>fs_read</code> — Read workspace &amp; inputs</span></label>
+            <label class="grant-check"><input type="checkbox" data-grant="fs_write" checked /><span><code>fs_write</code> — Create &amp; edit project files</span></label>
+            <label class="grant-check"><input type="checkbox" data-grant="shell_exec" checked /><span><code>shell_exec</code> — Run syntax checks &amp; builds</span></label>
+            <label class="grant-check"><input type="checkbox" data-grant="ollama_inspect" checked /><span><code>ollama_inspect</code> — Check local models</span></label>
+            <label class="grant-check"><input type="checkbox" data-grant="claude_delegate" checked /><span><code>claude_delegate</code> — Pull Claude Code in</span></label>
+            <label class="grant-check"><input type="checkbox" id="planNoShutdownCheck" checked /><span>⚡ No Auto-Shutdowns (Unlimited steps &amp; timeout)</span></label>
+          </div>
+
+          <div class="section-head" style="margin-top:14px;">
+            <h3>Approved Build Spec &amp; Notes</h3>
+            <button class="mini-btn" id="copyLastPlanBtn">Pull Latest Reply</button>
+          </div>
+          <textarea id="approvedPlanNotes" rows="8" placeholder="Your agreed build plan &amp; notes will appear here (editable). Saved as PROJECT_NOTES.md so it's always ready in the Artifact Room!"></textarea>
+
+          <button class="btn btn-primary" id="approveAndBuildBtn" style="width:100%;justify-content:center;margin-top:12px;padding:11px 14px;">
+            🚀 Approve Plan, Grant Tools &amp; Build
+          </button>
+          <p class="hint" style="text-align:center;">Saves <code>PROJECT_NOTES.md</code> + copies uploads into <code>_inputs/</code> + launches the Builder in Agent Lab.</p>
+        </aside>
+      </div>
+    </section>
+
     <!-- ================================================================ -->
     <!-- VIEW 1: AGENT LAB (DeepSeek Harness Clone + Live X-Ray)          -->
     <!-- ================================================================ -->
@@ -274,6 +429,95 @@
             </div>
           </div>
         </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- VIEW 2B: ARTIFACT ROOM (Built Projects, PC+Android Preview, Zips)-->
+    <!-- ================================================================ -->
+    <section class="view" id="view-artifacts">
+      <div class="page-grid artifacts-layout">
+        <!-- Left: Built Projects Shelf -->
+        <div class="panel pad">
+          <div class="section-head lg">
+            <div>
+              <h2>Artifact Room — Built Products &amp; Notes</h2>
+              <p class="subtitle">Every finished project in your workspace. Preview live on PC or Android phone over Wi-Fi, or download a zip of the full bundle, project only, or notes only.</p>
+            </div>
+            <button class="btn btn-ghost" id="refreshArtifactsBtn">↻ Refresh</button>
+          </div>
+          <div id="artifactsGrid" class="artifacts-grid">
+            <div class="empty-mini">Scanning workspace projects…</div>
+          </div>
+        </div>
+
+        <!-- Right: Selected Project Inspector & 3-Mode Zip Export -->
+        <div class="panel pad">
+          <div id="artifactDetailEmpty" class="inspector-placeholder">
+            <div class="hero-eyebrow">ARTIFACT VAULT</div>
+            <h3>Select a Built Project</h3>
+            <p class="subtitle">Click any project on the left to inspect its files and notes, open it on your PC or Android phone, or download:</p>
+            <ul style="color:var(--text-1);font-size:13px;padding-left:18px;">
+              <li><strong>Full Bundle (.zip)</strong> — Built project + all project notes</li>
+              <li><strong>Project Only (.zip)</strong> — Clean built app files only</li>
+              <li><strong>Notes Only (.zip)</strong> — Planning specs, README &amp; project notes</li>
+            </ul>
+          </div>
+
+          <div id="artifactDetailBox" class="hidden">
+            <div class="section-head">
+              <div>
+                <h2 id="artTitle">project-name</h2>
+                <div class="mono muted" id="artMeta" style="font-size:11.5px;margin-top:3px;"></div>
+              </div>
+              <span class="badge badge-emerald" id="artPlatformBadge">PC + Android</span>
+            </div>
+
+            <div class="download-trio">
+              <a class="btn btn-primary" id="dlFullBtn" href="#" download>📦 Full Bundle (.zip)</a>
+              <a class="btn btn-secondary" id="dlProjectBtn" href="#" download>🗂 Project Only (.zip)</a>
+              <a class="btn btn-ghost" id="dlNotesBtn" href="#" download>📝 Notes Only (.zip)</a>
+            </div>
+
+            <div id="artPreviewBar" class="preview-callout hidden">
+              <div>
+                <strong>Live App Preview (PC &amp; Android Wi-Fi)</strong>
+                <div class="mono muted" style="font-size:11px;margin-top:3px;">
+                  Android on same Wi-Fi: <code id="artLanUrl"></code>
+                </div>
+              </div>
+              <div class="action-row">
+                <a class="mini-btn" id="artOpenPreviewBtn" href="#" target="_blank" rel="noopener" style="text-decoration:none;border-color:var(--cyan);color:#fff;">Open on PC ↗</a>
+                <button class="mini-btn" id="artCopyLanBtn">Copy Phone Link</button>
+              </div>
+            </div>
+
+            <div class="section-head" style="margin-top:14px;">
+              <h3>Project Files &amp; Notes</h3>
+              <button class="mini-btn" id="artEditNotesBtn">Edit PROJECT_NOTES.md</button>
+            </div>
+            <div id="artFilesList" class="skill-pick-list"></div>
+
+            <div id="artFileViewer" class="hidden" style="margin-top:12px;">
+              <div class="section-head">
+                <span class="mono" id="artViewerTitle" style="font-size:12px;color:#7DD3FC;"></span>
+                <button class="mini-btn" id="artCloseViewerBtn">Close</button>
+              </div>
+              <pre class="code-pane tall" id="artViewerPre"></pre>
+            </div>
+
+            <div id="artNotesEditorBox" class="hidden" style="margin-top:12px;">
+              <div class="section-head">
+                <span class="mono" style="font-size:12px;color:#6EE7B7;">Editing PROJECT_NOTES.md</span>
+                <div class="action-row">
+                  <button class="mini-btn" id="artCancelNotesBtn">Cancel</button>
+                  <button class="mini-btn" id="artSaveNotesBtn" style="border-color:var(--emerald);color:#6EE7B7;">Save Notes</button>
+                </div>
+              </div>
+              <textarea id="artNotesTextarea" rows="8"></textarea>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -757,7 +1001,7 @@ ANTHROPIC_API_KEY=""</pre>
         <label class="perm-switch">
           <div>
             <strong>Allow Paths Outside Workspace</strong>
-            <span>Keep OFF to keep file tools and the shell runner inside your workspace folder. Claude Code in Full Autonomy is not covered: pick "Accept File Edits Only" for that.</span>
+            <span>Keep OFF to lock file edits strictly inside your workspace folder</span>
           </div>
           <input type="checkbox" id="permOutside" />
         </label>

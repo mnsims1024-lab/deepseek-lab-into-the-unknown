@@ -2,6 +2,7 @@
 sessions/*.jsonl
 installed-plugins/
 installed-skills/
+uploads/
 node_modules/
 .env
 .DS_Store

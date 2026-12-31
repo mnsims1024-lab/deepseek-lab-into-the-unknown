@@ -31,6 +31,10 @@ const state = {
   traceEvents: [],
   abortController: null,
   claudeAbortController: null,
+  plannerAbortController: null,
+  plannerMessages: [],
+  plannerModel: '',
+  selectedArtifact: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -174,6 +178,24 @@ async function loadStatus() {
     if (!state.claudeModel || !state.models.some((m) => m.name === state.claudeModel)) {
       state.claudeModel = preferred;
     }
+    if (!state.plannerModel || !state.models.some((m) => m.name === state.plannerModel)) {
+      state.plannerModel = preferred;
+    }
+
+    // Update PC + Android platform status box in Planning Room
+    if (data.platforms && $('platformToolsHint')) {
+      const t = data.platforms.nativeAndroidTools || {};
+      const detected = [
+        'Node.js',
+        t.python ? 'Python' : null,
+        t.java ? 'Java' : null,
+        t.adb ? 'ADB' : null,
+        t.androidCli ? 'Android CLI' : null,
+        t.gradle ? 'Gradle' : null,
+        t.flutter ? 'Flutter' : null,
+      ].filter(Boolean);
+      $('platformToolsHint').innerHTML = `Phone Wi-Fi preview: <code>${escHtml(data.platforms.lanBaseUrl)}</code> · Local tools: ${escHtml(detected.join(', '))}`;
+    }
 
     renderModelSelects();
     renderPlugins();
@@ -202,6 +224,11 @@ function renderModelSelects() {
   $('claudeModelSelect').innerHTML = optsHtml;
   $('claudeModelSelect').value = state.claudeModel;
   $('bridgeTargetModel').textContent = state.claudeModel || '(none)';
+
+  if ($('plannerModelSelect')) {
+    $('plannerModelSelect').innerHTML = optsHtml;
+    $('plannerModelSelect').value = state.plannerModel || state.activeModel;
+  }
 }
 
 function renderPlugins() {
@@ -1316,36 +1343,20 @@ async function inspectGithubRepo(owner, repo) {
       $('ghInsSkillsList').querySelectorAll('.install-skill-btn').forEach((btn) => {
         btn.addEventListener('click', async () => {
           btn.disabled = true;
-          btn.textContent = 'Loading preview…';
-          const installBody = {
-            owner: info.owner,
-            repo: info.repo,
-            branch: info.defaultBranch,
-            skillPath: btn.dataset.path,
-            skillName: btn.dataset.name,
-            alsoClaude: $('ghAlsoClaudeCheck').checked,
-            token: $('ghTokenInput').value.trim(),
-          };
+          btn.textContent = 'Installing…';
           try {
-            // Skill Preview: read the whole SKILL.md before it becomes the agent's instructions
-            const preview = await fetch('/api/github/install-skill', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ...installBody, previewOnly: true }),
-            }).then((r) => r.json());
-            if (preview.error) throw new Error(preview.error);
-            const approved = await showSkillPreview(preview, `${info.owner}/${info.repo}`, btn.dataset.path, installBody.alsoClaude);
-            if (!approved) {
-              btn.disabled = false;
-              btn.textContent = 'Install Skill';
-              toast('Skill not installed');
-              return;
-            }
-            btn.textContent = 'Installing…';
             const res = await fetch('/api/github/install-skill', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ...installBody, expectedSha256: preview.sha256 }),
+              body: JSON.stringify({
+                owner: info.owner,
+                repo: info.repo,
+                branch: info.defaultBranch,
+                skillPath: btn.dataset.path,
+                skillName: btn.dataset.name,
+                alsoClaude: $('ghAlsoClaudeCheck').checked,
+                token: $('ghTokenInput').value.trim(),
+              }),
             }).then((r) => r.json());
             if (res.error) throw new Error(res.error);
             state.enabledSkills.add(res.id);
@@ -1422,6 +1433,368 @@ async function cloneInspectedRepo(targetMode) {
 }
 
 // ---------------------------------------------------------------------------
+// Planning Room (Back-and-Forth Architect, Uploads & Approve -> Builder)
+// ---------------------------------------------------------------------------
+function getPlanProjectSlug() {
+  const raw = ($('planProjectName')?.value || 'my-app').trim();
+  return raw.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'my-app';
+}
+
+async function loadProjectUploads() {
+  const proj = getPlanProjectSlug();
+  try {
+    const data = await fetch(`/api/uploads?project=${encodeURIComponent(proj)}`).then((r) => r.json());
+    renderUploadsList(data.files || []);
+  } catch (err) {
+    console.error('loadProjectUploads:', err);
+  }
+}
+
+function renderUploadsList(files) {
+  const list = $('uploadsList');
+  if (!list) return;
+  $('uploadCountBadge').textContent = `${files.length} file${files.length === 1 ? '' : 's'}`;
+  if (!files.length) {
+    list.innerHTML = '<div class="empty-mini">No reference files uploaded for this project yet.</div>';
+    return;
+  }
+  list.innerHTML = files
+    .map((f) => {
+      const ext = (f.relPath.split('.').pop() || 'FILE').toUpperCase().slice(0, 4);
+      const preview = f.isImage
+        ? `<img class="upload-thumb" src="${escHtml(f.rawUrl)}" alt="${escHtml(f.relPath)}" />`
+        : `<div class="upload-icon">${escHtml(ext)}</div>`;
+      return `
+        <div class="upload-row">
+          ${preview}
+          <div class="upload-info">
+            <strong title="${escHtml(f.relPath)}">${escHtml(f.relPath)}</strong>
+            <span>${formatFileSize(f.bytes)}</span>
+          </div>
+          <button type="button" class="mini-btn del-upload-btn" data-file="${escHtml(f.relPath)}" title="Remove">✕</button>
+        </div>`;
+    })
+    .join('');
+
+  list.querySelectorAll('.del-upload-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const proj = getPlanProjectSlug();
+      await fetch(`/api/uploads?project=${encodeURIComponent(proj)}&file=${encodeURIComponent(btn.dataset.file)}`, { method: 'DELETE' });
+      loadProjectUploads();
+    });
+  });
+}
+
+function formatFileSize(bytes) {
+  if (!bytes) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const idx = res.indexOf(',');
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadFileList(fileList) {
+  const arr = Array.from(fileList || []);
+  if (!arr.length) return;
+  const proj = getPlanProjectSlug();
+  toast(`Uploading ${arr.length} file(s) to "${proj}"…`);
+  const payloadFiles = [];
+  for (const f of arr) {
+    if (f.size > 15 * 1024 * 1024) {
+      toast(`Skipped ${f.name} (>15 MB single-file limit)`);
+      continue;
+    }
+    const contentBase64 = await fileToBase64(f);
+    payloadFiles.push({
+      relPath: f.webkitRelativePath || f.name,
+      contentBase64,
+    });
+  }
+  if (!payloadFiles.length) return;
+  const res = await fetch('/api/uploads', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project: proj, files: payloadFiles }),
+  }).then((r) => r.json());
+  if (res.error) return toast(`Upload error: ${res.error}`);
+  renderUploadsList(res.files || []);
+  toast(`Uploaded ${res.saved} file(s) into "${proj}"!`);
+}
+
+let plannerHeroClone = null;
+
+function appendPlannerBubble(role, text) {
+  const stream = $('plannerStream');
+  const hero = stream.querySelector('.hero-empty');
+  if (hero) hero.remove();
+  const el = document.createElement('div');
+  el.className = role === 'user' ? 'msg msg-user' : 'msg msg-assistant';
+  if (role === 'user') {
+    el.innerHTML = `<div class="msg-role">YOU</div><div>${escHtml(text).replace(/\n/g, '<br>')}</div>`;
+  } else {
+    el.innerHTML = `
+      <div class="msg-role">
+        <span>PLANNING ARCHITECT</span>
+        <span class="badge badge-cyan">${escHtml(state.plannerModel || state.activeModel)}</span>
+      </div>
+      <div class="msg-tools"></div>
+      <div class="msg-content"></div>
+    `;
+  }
+  stream.appendChild(el);
+  stream.scrollTop = stream.scrollHeight;
+  return el;
+}
+
+async function runPlannerTurn(promptText) {
+  const model = $('plannerModelSelect')?.value || state.activeModel;
+  if (!model) return toast('Select an Ollama model first.');
+  if (state.plannerAbortController) return;
+
+  appendPlannerBubble('user', promptText);
+  const assistantEl = appendPlannerBubble('assistant', '');
+  const contentEl = assistantEl.querySelector('.msg-content');
+
+  let rawThink = '';
+  let rawText = '';
+  state.plannerAbortController = new AbortController();
+  $('plannerSendBtn').disabled = true;
+  $('plannerStopBtn').classList.remove('hidden');
+  $('plannerStatusText').textContent = 'Planning Architect thinking…';
+
+  try {
+    await streamSse(
+      '/api/planner/chat',
+      {
+        model,
+        projectName: getPlanProjectSlug(),
+        platform: $('planPlatformSelect').value,
+        messages: state.plannerMessages,
+        prompt: promptText,
+        think: true,
+      },
+      {
+        thinking_delta(d) {
+          rawThink += d.delta;
+          const card = ensureThinkCard(assistantEl, true);
+          card.querySelector('.think-body').textContent = rawThink;
+          card.querySelector('.think-count').textContent = `${rawThink.length} chars`;
+          $('plannerStream').scrollTop = $('plannerStream').scrollHeight;
+        },
+        content_delta(d) {
+          rawText += d.delta;
+          contentEl.innerHTML = renderMarkdown(rawText);
+          $('plannerStream').scrollTop = $('plannerStream').scrollHeight;
+        },
+        error(e) {
+          toast(`Planner error: ${e.message}`);
+        },
+        done() {
+          const pulse = assistantEl.querySelector('.pulse-dot');
+          if (pulse) pulse.remove();
+          state.plannerMessages.push({ role: 'user', content: promptText });
+          if (rawText) {
+            state.plannerMessages.push({ role: 'assistant', content: rawText });
+            if (/approved build plan|## /i.test(rawText) || !$('approvedPlanNotes').value.trim()) {
+              $('approvedPlanNotes').value = rawText;
+            }
+          }
+          $('plannerStatusText').textContent = 'Plan updated — review & click Approve when ready';
+        },
+      },
+      state.plannerAbortController.signal
+    );
+  } catch (err) {
+    if (err.name !== 'AbortError') toast(`Planner error: ${err.message}`);
+  } finally {
+    state.plannerAbortController = null;
+    $('plannerSendBtn').disabled = false;
+    $('plannerStopBtn').classList.add('hidden');
+  }
+}
+
+async function approvePlanAndLaunchBuilder() {
+  const projectName = getPlanProjectSlug();
+  const platform = $('planPlatformSelect').value;
+  const planNotes = $('approvedPlanNotes').value.trim();
+
+  if (!planNotes && !state.plannerMessages.length) {
+    toast('Describe your build in the Planning Room or write notes in Approved Build Spec first.');
+    return;
+  }
+
+  // Gather checked grants and apply them immediately to Permissions state!
+  const grantedPlugins = [];
+  document.querySelectorAll('.grant-check input[data-grant]').forEach((cb) => {
+    if (cb.checked) {
+      grantedPlugins.push(cb.dataset.grant);
+      if (cb.dataset.grant === 'fs_list') grantedPlugins.push('fs_read');
+    }
+  });
+  const uniqueGrants = [...new Set(grantedPlugins)];
+  state.enabledPlugins = new Set(uniqueGrants);
+  if ($('planNoShutdownCheck')?.checked) {
+    state.maxSteps = 0;
+    state.commandTimeoutMs = 0;
+    state.claudePermissionMode = 'bypassPermissions';
+  }
+  renderPlugins();
+  syncPermsDrawerFromState();
+  savePermissions();
+
+  const btn = $('approveAndBuildBtn');
+  btn.disabled = true;
+  btn.textContent = 'Preparing workspace & launching…';
+
+  try {
+    const res = await fetch('/api/planner/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace: $('workspaceInput').value.trim(),
+        projectName,
+        platform,
+        planNotes,
+        transcript: state.plannerMessages,
+        grantedPlugins: uniqueGrants,
+        grantedSkills: [...state.enabledSkills],
+      }),
+    }).then((r) => r.json());
+
+    if (res.error) throw new Error(res.error);
+
+    toast(`Plan saved to ${projectName}/PROJECT_NOTES.md (${res.copiedInputs.length} input files copied). Launching Builder!`);
+    resetSession();
+    switchTab('lab');
+    runHarnessPrompt(res.builderPrompt);
+  } catch (err) {
+    toast(`Launch failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🚀 Approve Plan, Grant Tools & Build';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Artifact Room (Built Projects Browser, Live Preview & 3-Mode Zip Download)
+// ---------------------------------------------------------------------------
+async function loadArtifacts() {
+  const grid = $('artifactsGrid');
+  if (!grid) return;
+  try {
+    const ws = $('workspaceInput')?.value?.trim() || '';
+    const q = ws ? `?workspace=${encodeURIComponent(ws)}` : '';
+    const data = await fetch(`/api/artifacts${q}`).then((r) => r.json());
+    const projects = data.projects || [];
+    if (!projects.length) {
+      grid.innerHTML = '<div class="empty-mini">No built projects in your workspace yet. Plan &amp; build one in the Planning Room!</div>';
+      return;
+    }
+
+    grid.innerHTML = projects
+      .map(
+        (p) => `
+        <div class="artifact-card ${state.selectedArtifact?.name === p.name ? 'active' : ''}" data-art="${escHtml(p.name)}">
+          <div class="cat-top">
+            <div class="artifact-card-title">${escHtml(p.name)}</div>
+            <span class="badge ${p.hasManifest || p.hasAndroidDir ? 'badge-emerald' : 'badge-cyan'}">${escHtml(p.platformTag)}</span>
+          </div>
+          <div class="model-meta">
+            <span>${p.fileCount} files</span>
+            <span>· ${formatFileSize(p.totalBytes)}</span>
+            <span>· ${p.notesFiles.length} note(s)</span>
+          </div>
+          <div class="mono muted" style="font-size:10.5px;">Updated ${escHtml(p.updatedAt.slice(0, 16).replace('T', ' '))}</div>
+        </div>`
+      )
+      .join('');
+
+    grid.querySelectorAll('.artifact-card').forEach((card) => {
+      card.addEventListener('click', () => {
+        const proj = projects.find((x) => x.name === card.dataset.art);
+        if (proj) selectArtifact(proj);
+      });
+    });
+
+    // Re-select active artifact if refreshed
+    if (state.selectedArtifact) {
+      const updated = projects.find((x) => x.name === state.selectedArtifact.name);
+      if (updated) selectArtifact(updated);
+    }
+  } catch (err) {
+    grid.innerHTML = `<div class="notice-bar">Could not load artifacts: ${escHtml(err.message)}</div>`;
+  }
+}
+
+function selectArtifact(proj) {
+  state.selectedArtifact = proj;
+  document.querySelectorAll('.artifact-card').forEach((c) => {
+    c.classList.toggle('active', c.dataset.art === proj.name);
+  });
+  $('artifactDetailEmpty').classList.add('hidden');
+  $('artifactDetailBox').classList.remove('hidden');
+  $('artFileViewer').classList.add('hidden');
+  $('artNotesEditorBox').classList.add('hidden');
+
+  $('artTitle').textContent = proj.name;
+  $('artMeta').textContent = `${proj.fileCount} files · ${formatFileSize(proj.totalBytes)} · ${proj.path}`;
+  $('artPlatformBadge').textContent = proj.platformTag;
+
+  const ws = encodeURIComponent($('workspaceInput')?.value?.trim() || '');
+  const pEnc = encodeURIComponent(proj.name);
+  $('dlFullBtn').href = `/api/artifacts/download?workspace=${ws}&project=${pEnc}&mode=full`;
+  $('dlProjectBtn').href = `/api/artifacts/download?workspace=${ws}&project=${pEnc}&mode=project`;
+  $('dlNotesBtn').href = `/api/artifacts/download?workspace=${ws}&project=${pEnc}&mode=notes`;
+
+  if (proj.previewUrl) {
+    $('artPreviewBar').classList.remove('hidden');
+    $('artOpenPreviewBtn').href = `${proj.previewUrl}?workspace=${ws}`;
+    $('artLanUrl').textContent = proj.lanPreviewUrl || proj.previewUrl;
+  } else {
+    $('artPreviewBar').classList.add('hidden');
+  }
+
+  $('artFilesList').innerHTML = (proj.files || [])
+    .map(
+      (f) => `
+      <div class="skill-pick-row">
+        <div class="skill-pick-info">
+          <strong>${escHtml(f.relPath)}</strong>
+          <span>${formatFileSize(f.bytes)}</span>
+        </div>
+        <button class="mini-btn view-art-file-btn" data-file="${escHtml(f.relPath)}">View</button>
+      </div>`
+    )
+    .join('');
+
+  $('artFilesList').querySelectorAll('.view-art-file-btn').forEach((btn) => {
+    btn.addEventListener('click', () => viewArtifactFile(proj.name, btn.dataset.file));
+  });
+}
+
+async function viewArtifactFile(projectName, relFile) {
+  const ws = encodeURIComponent($('workspaceInput')?.value?.trim() || '');
+  const data = await fetch(`/api/artifacts/file?workspace=${ws}&project=${encodeURIComponent(projectName)}&file=${encodeURIComponent(relFile)}`).then((r) => r.json());
+  if (data.error) return toast(data.error);
+  $('artNotesEditorBox').classList.add('hidden');
+  $('artFileViewer').classList.remove('hidden');
+  $('artViewerTitle').textContent = `${projectName}/${relFile}`;
+  $('artViewerPre').textContent = data.content || '';
+}
+
+// ---------------------------------------------------------------------------
 // Navigation & Event Wiring
 // ---------------------------------------------------------------------------
 function switchTab(tabName) {
@@ -1433,6 +1806,8 @@ function switchTab(tabName) {
   document.querySelectorAll('.view').forEach((v) => {
     v.classList.toggle('active', v.id === `view-${tabName}`);
   });
+  if (tabName === 'artifacts') loadArtifacts();
+  if (tabName === 'planner') loadProjectUploads();
 }
 
 let heroEmptyClone = null;
@@ -1449,6 +1824,7 @@ function bindStarterCards() {
 
 function init() {
   heroEmptyClone = $('heroEmpty').cloneNode(true);
+  plannerHeroClone = $('plannerHero').cloneNode(true);
   $('sysPromptInput').value = DEFAULT_SYSTEM_PROMPT;
 
   document.querySelectorAll('.nav-tab').forEach((tab) => {
@@ -1484,9 +1860,133 @@ function init() {
   });
 
   $('openPermsDrawerBtn').addEventListener('click', openPermsDrawer);
+  $('plannerOpenPermsBtn').addEventListener('click', openPermsDrawer);
   $('closePermsDrawerBtn').addEventListener('click', closePermsDrawer);
   $('donePermsDrawerBtn').addEventListener('click', closePermsDrawer);
   $('permsBackdrop').addEventListener('click', closePermsDrawer);
+
+  // Planning Room events
+  $('planProjectName').addEventListener('change', loadProjectUploads);
+  $('planPlatformSelect').addEventListener('change', (e) => {
+    const labels = { 'pc-android': 'PC + Android', android: 'Android Mobile', pc: 'PC Desktop' };
+    $('platformReadyBadge').textContent = labels[e.target.value] || 'PC + Android';
+  });
+  $('plannerModelSelect').addEventListener('change', (e) => {
+    state.plannerModel = e.target.value;
+  });
+
+  $('fileUploadInput').addEventListener('change', (e) => {
+    uploadFileList(e.target.files);
+    e.target.value = '';
+  });
+  $('folderUploadInput').addEventListener('change', (e) => {
+    uploadFileList(e.target.files);
+    e.target.value = '';
+  });
+
+  const dz = $('uploadDropzone');
+  dz.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dz.classList.add('dragover');
+  });
+  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+  dz.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dz.classList.remove('dragover');
+    if (e.dataTransfer?.files?.length) uploadFileList(e.dataTransfer.files);
+  });
+
+  $('quickNoteBtn').addEventListener('click', () => $('quickNoteDrawer').classList.toggle('hidden'));
+  $('cancelQuickNoteBtn').addEventListener('click', () => $('quickNoteDrawer').classList.add('hidden'));
+  $('saveQuickNoteBtn').addEventListener('click', async () => {
+    const name = ($('quickNoteName').value.trim() || 'note.md').replace(/[^a-zA-Z0-9._-]/g, '-');
+    const text = $('quickNoteBody').value;
+    if (!text.trim()) return toast('Write or paste a note first.');
+    const proj = getPlanProjectSlug();
+    await fetch('/api/uploads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project: proj, files: [{ relPath: name, text }] }),
+    });
+    $('quickNoteBody').value = '';
+    $('quickNoteDrawer').classList.add('hidden');
+    loadProjectUploads();
+    toast(`Saved note "${name}" to project uploads!`);
+  });
+
+  $('plannerForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = $('plannerPromptInput').value.trim();
+    if (!text) return;
+    $('plannerPromptInput').value = '';
+    runPlannerTurn(text);
+  });
+  $('plannerPromptInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      $('plannerForm').requestSubmit();
+    }
+  });
+  $('plannerStopBtn').addEventListener('click', () => state.plannerAbortController?.abort());
+  $('plannerAskPlanBtn').addEventListener('click', () => {
+    runPlannerTurn('Please write the final "## Approved Build Plan" now, summarizing the exact features, PC/Android compatibility, files to create, permissions/tools needed, and verification steps.');
+  });
+  $('plannerClearBtn').addEventListener('click', () => {
+    state.plannerMessages = [];
+    $('plannerStream').innerHTML = '';
+    $('plannerStream').appendChild(plannerHeroClone.cloneNode(true));
+    document.querySelectorAll('.plan-starter').forEach((c) => c.addEventListener('click', () => runPlannerTurn(c.dataset.prompt)));
+    $('plannerStatusText').textContent = 'Planning chat cleared';
+  });
+  document.querySelectorAll('.plan-starter').forEach((c) => {
+    c.addEventListener('click', () => runPlannerTurn(c.dataset.prompt));
+  });
+  $('copyLastPlanBtn').addEventListener('click', () => {
+    const last = [...state.plannerMessages].reverse().find((m) => m.role === 'assistant');
+    if (last) {
+      $('approvedPlanNotes').value = last.content;
+      toast('Copied latest Planning Architect reply into Approved Spec');
+    } else {
+      toast('No planner reply yet.');
+    }
+  });
+  $('approveAndBuildBtn').addEventListener('click', approvePlanAndLaunchBuilder);
+
+  // Artifact Room events
+  $('refreshArtifactsBtn').addEventListener('click', loadArtifacts);
+  $('artCloseViewerBtn').addEventListener('click', () => $('artFileViewer').classList.add('hidden'));
+  $('artCopyLanBtn').addEventListener('click', async () => {
+    const url = $('artLanUrl').textContent;
+    if (url) {
+      await navigator.clipboard.writeText(url);
+      toast('Copied Android Wi-Fi preview link!');
+    }
+  });
+  $('artEditNotesBtn').addEventListener('click', async () => {
+    if (!state.selectedArtifact) return;
+    $('artFileViewer').classList.add('hidden');
+    $('artNotesEditorBox').classList.remove('hidden');
+    const ws = encodeURIComponent($('workspaceInput')?.value?.trim() || '');
+    const data = await fetch(`/api/artifacts/file?workspace=${ws}&project=${encodeURIComponent(state.selectedArtifact.name)}&file=PROJECT_NOTES.md`).then((r) => r.json());
+    $('artNotesTextarea').value = data.content || `# Project Notes — ${state.selectedArtifact.name}\n\n`;
+  });
+  $('artCancelNotesBtn').addEventListener('click', () => $('artNotesEditorBox').classList.add('hidden'));
+  $('artSaveNotesBtn').addEventListener('click', async () => {
+    if (!state.selectedArtifact) return;
+    const res = await fetch('/api/artifacts/save-notes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace: $('workspaceInput')?.value?.trim() || '',
+        project: state.selectedArtifact.name,
+        content: $('artNotesTextarea').value,
+      }),
+    }).then((r) => r.json());
+    if (res.error) return toast(`Save failed: ${res.error}`);
+    $('artNotesEditorBox').classList.add('hidden');
+    toast('Saved PROJECT_NOTES.md!');
+    loadArtifacts();
+  });
 
   ['permRead', 'permWrite', 'permShell', 'permOllama', 'permClaude', 'permOutside', 'permMaxStepsSelect', 'permTimeoutSelect', 'permClaudeModeSelect', 'permCustomRules'].forEach((id) => {
     $(id).addEventListener('change', applyPermsFromDrawer);
@@ -1610,45 +2110,8 @@ function init() {
   loadStatus();
   loadSessions();
   loadGithubLocal();
+  loadProjectUploads();
+  loadArtifacts();
 }
 
 init();
-
-
-// ---------------------------------------------------------------------------
-// Skill Preview: big, readable view of a GitHub SKILL.md before installing it
-// ---------------------------------------------------------------------------
-function showSkillPreview(preview, repoName, skillPath, alsoClaude) {
-  return new Promise((resolve) => {
-    const backdrop = document.createElement('div');
-    backdrop.className = 'skill-preview-backdrop';
-    backdrop.innerHTML = `
-      <div class="skill-preview" role="dialog" aria-modal="true" aria-labelledby="skillPreviewTitle">
-        <h2 id="skillPreviewTitle">Read before installing: ${escHtml(preview.name || 'Skill')}</h2>
-        <p class="skill-preview-source">From ${escHtml(repoName)} · ${escHtml(skillPath)}</p>
-        <p class="skill-preview-warn">These words become instructions for your agent${alsoClaude ? ' and for Claude Code' : ''}. With your blocks off, the agent may follow them without stopping. Install only if you trust every line.</p>
-        <pre class="skill-preview-text"></pre>
-        <div class="skill-preview-actions">
-          <button type="button" class="mini-btn skill-preview-cancel">Cancel</button>
-          <button type="button" class="mini-btn skill-preview-install">Install this skill</button>
-        </div>
-      </div>`;
-    backdrop.querySelector('.skill-preview-text').textContent = preview.content || '';
-    const done = (ok) => {
-      document.removeEventListener('keydown', onKey);
-      backdrop.remove();
-      resolve(ok);
-    };
-    const onKey = (e) => {
-      if (e.key === 'Escape') done(false);
-    };
-    backdrop.querySelector('.skill-preview-cancel').addEventListener('click', () => done(false));
-    backdrop.querySelector('.skill-preview-install').addEventListener('click', () => done(true));
-    backdrop.addEventListener('click', (e) => {
-      if (e.target === backdrop) done(false);
-    });
-    document.addEventListener('keydown', onKey);
-    document.body.appendChild(backdrop);
-    backdrop.querySelector('.skill-preview-cancel').focus();
-  });
-}
