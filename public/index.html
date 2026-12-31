@@ -100,8 +100,8 @@
           <div class="control-group" style="margin-bottom:12px;">
             <label for="planPlatformSelect">Build Target (PC &amp; Android)</label>
             <select id="planPlatformSelect" class="select-input">
-              <option value="pc-android" selected>PC + Android Phone (Responsive Installable PWA)</option>
-              <option value="android">Android Mobile-First (PWA + APK/Capacitor Ready)</option>
+              <option value="pc-android" selected>PC + Android Native APK &amp; PWA (Recommended)</option>
+              <option value="android">Android Native APK (Mobile-First)</option>
               <option value="pc">Windows PC Desktop Web / Local App</option>
             </select>
           </div>
@@ -477,6 +477,31 @@
               <a class="btn btn-primary" id="dlFullBtn" href="#" download>📦 Full Bundle (.zip)</a>
               <a class="btn btn-secondary" id="dlProjectBtn" href="#" download>🗂 Project Only (.zip)</a>
               <a class="btn btn-ghost" id="dlNotesBtn" href="#" download>📝 Notes Only (.zip)</a>
+            </div>
+
+            <!-- Native Android APK Builder & Multi-Phone USB/Wi-Fi Installer -->
+            <div class="android-apk-box" id="androidApkBox">
+              <div class="section-head" style="margin-bottom:8px;">
+                <h3>🤖 Native Android (.apk) &amp; Phone Installer</h3>
+                <span class="badge badge-emerald" id="apkSdkBadge">Android SDK Ready</span>
+              </div>
+              <div class="action-row" style="margin-bottom:8px;">
+                <button class="btn btn-primary" id="buildApkBtn">🤖 Build Native Android (.apk)</button>
+                <a class="btn btn-secondary hidden" id="dlApkBtn" href="#" download>⬇ Download .apk</a>
+                <button class="mini-btn hidden" id="copyApkLanBtn">Copy Phone Wi-Fi .apk Link</button>
+              </div>
+              <div id="apkBuildLogBox" class="hidden" style="margin-bottom:8px;">
+                <pre class="code-pane short" id="apkBuildLogPre"></pre>
+              </div>
+              <div class="usb-devices-bar">
+                <div class="section-head" style="margin-bottom:6px;">
+                  <span class="mono" style="font-size:11px;color:var(--text-1);">📱 Connected Android Phones (USB / ADB)</span>
+                  <button class="mini-btn" id="refreshPhonesBtn">↻ Scan Phones</button>
+                </div>
+                <div id="connectedPhonesList" class="phones-list">
+                  <div class="empty-mini">Plug in your Android phone(s) with USB Debugging ON, then click Scan Phones — or download the .apk over Wi-Fi!</div>
+                </div>
+              </div>
             </div>
 
             <div id="artPreviewBar" class="preview-callout hidden">

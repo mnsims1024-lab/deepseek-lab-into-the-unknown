@@ -1105,6 +1105,26 @@ textarea { font-family: var(--font-sans); resize: vertical; }
   border: 1px solid rgba(16, 185, 129, 0.34);
 }
 
+.android-apk-box {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(14, 24, 48, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+}
+
+.usb-devices-bar {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.phones-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .plugin-list.compact-list { max-height: 140px; }
 
 /* GitHub Hub */

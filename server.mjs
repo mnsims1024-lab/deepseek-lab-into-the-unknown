@@ -106,6 +106,141 @@ function detectOllamaBinary() {
   ]);
 }
 
+function detectAndroidEnv() {
+  const home = os.homedir();
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const sdkDir = [
+    process.env.ANDROID_HOME,
+    process.env.ANDROID_SDK_ROOT,
+    path.join(localAppData, 'Android', 'Sdk'),
+  ].find((d) => d && fs.existsSync(d)) || null;
+
+  let javaHome = process.env.JAVA_HOME && fs.existsSync(process.env.JAVA_HOME) ? process.env.JAVA_HOME : null;
+  if (!javaHome) {
+    for (const base of ['C:\\Program Files\\Eclipse Adoptium', 'C:\\Program Files\\Java', 'C:\\Program Files\\Microsoft']) {
+      if (fs.existsSync(base)) {
+        const match = fs.readdirSync(base).find((n) => /^jdk-/i.test(n));
+        if (match) {
+          javaHome = path.join(base, match);
+          break;
+        }
+      }
+    }
+  }
+
+  let buildToolsDir = null;
+  let buildToolsVersion = null;
+  let platformJar = null;
+  let platformApi = null;
+  let adbBin = null;
+
+  if (sdkDir) {
+    const btRoot = path.join(sdkDir, 'build-tools');
+    if (fs.existsSync(btRoot)) {
+      const vers = fs
+        .readdirSync(btRoot)
+        .filter((v) => fs.existsSync(path.join(btRoot, v, 'aapt2.exe')))
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      if (vers.length) {
+        buildToolsVersion = vers[0];
+        buildToolsDir = path.join(btRoot, vers[0]);
+      }
+    }
+    const platRoot = path.join(sdkDir, 'platforms');
+    if (fs.existsSync(platRoot)) {
+      const plats = fs
+        .readdirSync(platRoot)
+        .filter((p) => /^android-\d+$/.test(p) && fs.existsSync(path.join(platRoot, p, 'android.jar')))
+        .sort((a, b) => parseInt(b.slice(8), 10) - parseInt(a.slice(8), 10));
+      if (plats.length) {
+        // Prefer android-35 if available, else newest
+        const pick = plats.includes('android-35') ? 'android-35' : plats[0];
+        platformApi = parseInt(pick.slice(8), 10);
+        platformJar = path.join(platRoot, pick, 'android.jar');
+      }
+    }
+    const candAdb = path.join(sdkDir, 'platform-tools', 'adb.exe');
+    if (fs.existsSync(candAdb)) adbBin = candAdb;
+  }
+
+  const androidCli = findExecutable([
+    whereExe('android'),
+    path.join(home, 'AppData', 'AndroidCLI', 'android.exe'),
+  ]);
+
+  const apkReady = Boolean(
+    sdkDir &&
+      javaHome &&
+      buildToolsDir &&
+      platformJar &&
+      fs.existsSync(path.join(javaHome, 'bin', 'javac.exe')) &&
+      fs.existsSync(path.join(buildToolsDir, 'aapt2.exe')) &&
+      fs.existsSync(path.join(buildToolsDir, 'd8.bat')) &&
+      fs.existsSync(path.join(buildToolsDir, 'zipalign.exe')) &&
+      fs.existsSync(path.join(buildToolsDir, 'apksigner.bat'))
+  );
+
+  return {
+    sdkDir,
+    javaHome,
+    buildToolsDir,
+    buildToolsVersion,
+    platformJar,
+    platformApi,
+    adbBin,
+    androidCli,
+    apkReady,
+  };
+}
+
+function buildAugmentedEnv(extra = {}) {
+  const and = detectAndroidEnv();
+  const pathParts = [];
+  if (and.sdkDir) pathParts.push(path.join(and.sdkDir, 'platform-tools'));
+  if (and.buildToolsDir) pathParts.push(and.buildToolsDir);
+  if (and.androidCli) pathParts.push(path.dirname(and.androidCli));
+  if (and.javaHome) pathParts.push(path.join(and.javaHome, 'bin'));
+  const mergedPath = [...pathParts, process.env.PATH || ''].filter(Boolean).join(path.delimiter);
+  return {
+    ...process.env,
+    ...(and.sdkDir ? { ANDROID_HOME: and.sdkDir, ANDROID_SDK_ROOT: and.sdkDir } : {}),
+    ...(and.javaHome ? { JAVA_HOME: and.javaHome } : {}),
+    PATH: mergedPath,
+    ...extra,
+  };
+}
+
+function listConnectedAndroidDevices() {
+  const and = detectAndroidEnv();
+  if (!and.adbBin) return [];
+  try {
+    const out = execFileSync(and.adbBin, ['devices', '-l'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    });
+    return out
+      .split(/\r?\n/)
+      .slice(1)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('*'))
+      .map((line) => {
+        const parts = line.split(/\s+/);
+        const serial = parts[0];
+        const state = parts[1] || 'unknown';
+        const modelMatch = line.match(/model:([^\s]+)/);
+        const deviceMatch = line.match(/device:([^\s]+)/);
+        return {
+          serial,
+          state,
+          model: modelMatch ? modelMatch[1].replace(/_/g, ' ') : deviceMatch ? deviceMatch[1] : serial,
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Append-Only Session Trajectory Store (JSONL — DeepSeek Harness style)
 // ---------------------------------------------------------------------------
@@ -323,6 +458,7 @@ const HARNESS_PLUGINS = {
         const isWin = process.platform === 'win32';
         const child = spawn(isWin ? 'powershell.exe' : 'sh', isWin ? ['-NoProfile', '-Command', cmd] : ['-c', cmd], {
           cwd: ctx.workspace,
+          env: buildAugmentedEnv(),
           windowsHide: true,
         });
         let stdout = '';
@@ -414,13 +550,12 @@ function buildClaudePermissionArgs(permissionMode) {
 
 function runClaudeHeadlessOnce({ claudeBin, model, prompt, workspace, permissionMode = 'bypassPermissions', timeoutMs = 0 }) {
   return new Promise((resolve) => {
-    const env = {
-      ...process.env,
+    const env = buildAugmentedEnv({
       ANTHROPIC_BASE_URL: OLLAMA_BASE,
       ANTHROPIC_AUTH_TOKEN: 'ollama',
       ANTHROPIC_API_KEY: '',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-    };
+    });
     const isCmd = claudeBin.toLowerCase().endsWith('.cmd') || claudeBin.toLowerCase().endsWith('.bat');
     const permArgs = buildClaudePermissionArgs(permissionMode);
     const args = ['-p', prompt, '--model', model, ...permArgs, '--output-format', 'json'];
@@ -585,6 +720,7 @@ async function handleStatus(res, urlObj) {
   const dshBin = detectDshBinary();
   const ollamaBin = detectOllamaBinary();
   const lanIp = getLanIpv4();
+  const andEnv = detectAndroidEnv();
 
   sendJson(res, 200, {
     ollama: {
@@ -610,12 +746,16 @@ async function handleStatus(res, urlObj) {
     platforms: {
       pcReady: true,
       androidPwaReady: true,
+      androidApkReady: andEnv.apkReady,
+      androidSdkDir: andEnv.sdkDir,
+      androidPlatformApi: andEnv.platformApi,
+      androidBuildTools: andEnv.buildToolsVersion,
       lanIp,
       lanBaseUrl: `http://${lanIp}:${PORT}`,
       nativeAndroidTools: {
-        androidCli: Boolean(whereExe('android')),
-        adb: Boolean(whereExe('adb')),
-        java: Boolean(whereExe('java')),
+        androidCli: Boolean(andEnv.androidCli),
+        adb: Boolean(andEnv.adbBin),
+        java: Boolean(andEnv.javaHome),
         gradle: Boolean(whereExe('gradle')),
         flutter: Boolean(whereExe('flutter')),
         npx: Boolean(whereExe('npx')),
@@ -1119,7 +1259,7 @@ async function handleClaudeRun(req, res) {
     const isCmd = claudeBin.toLowerCase().endsWith('.cmd') || claudeBin.toLowerCase().endsWith('.bat');
     const child = spawn(claudeBin, args, {
       cwd: workspace,
-      env: { ...process.env, ...injectedEnv },
+      env: buildAugmentedEnv(injectedEnv),
       shell: isCmd,
       windowsHide: true,
     });
@@ -1804,15 +1944,17 @@ async function handleUploadsDelete(res, urlObj) {
 // Planning Room (Back-and-Forth Architect Chat + Approve & Handoff)
 // ---------------------------------------------------------------------------
 const PLATFORM_BLUEPRINTS = {
-  'pc-android': `TARGET PLATFORM: PC + Android (Cross-Platform Responsive PWA)
-- Build a responsive web application that works cleanly on BOTH Windows PC desktop screens AND Android phones (portrait & landscape).
+  'pc-android': `TARGET PLATFORM: PC + Android Native APK & PWA (Cross-Platform)
+- Build a responsive web application that works cleanly on BOTH Windows PC desktop screens AND Android phones (portrait & landscape), AND packages into a 1-click Native Android .apk in the Artifact Room!
+- Use relative asset paths (./styles.css, ./app.js) with zero external CDN dependencies so it runs 100% offline inside both a PC browser AND a native Android WebView APK (file:///android_asset/www/index.html).
 - Include mobile viewport meta with viewport-fit=cover, safe-area insets, large touch-friendly controls (>=48px tap targets), and keyboard shortcuts on PC.
-- Include a complete Progressive Web App setup: valid manifest.json (with icons & standalone display), inline/SVG app icon, and a clean offline service worker (sw.js) so the user can install it straight to their Android home screen AND Windows desktop in 1 tap.
-- Work completely offline with zero mandatory paid APIs. Save user data locally (localStorage/IndexedDB).`,
+- Include manifest.json and an offline service worker (sw.js) for PWA installability alongside native APK compilation.
+- Store user data locally (localStorage/IndexedDB).`,
   pc: `TARGET PLATFORM: Windows PC Desktop Web / Local App
 - Build a responsive desktop-optimized application with rich keyboard shortcuts, clean layout for wide displays, and zero external paid dependencies.`,
-  android: `TARGET PLATFORM: Android Mobile-First App (Installable PWA + Android/Capacitor Ready)
-- Build a mobile-first, touch-optimized Android app with bottom navigation / thumb-zone controls (>=48px tap targets), viewport-fit=cover, manifest.json, offline sw.js service worker, and clean structure ready for both Android Chrome "Install App" and Capacitor APK wrapping.`,
+  android: `TARGET PLATFORM: Android Native APK (Mobile-First)
+- Build a touch-optimized Android app with thumb-zone navigation (>=48px tap targets), viewport-fit=cover, relative asset paths (./styles.css, ./app.js), and zero CDN dependencies so it compiles cleanly into a real signed Android .apk in the Artifact Room and installs directly onto the user's Android phones via USB (ADB) or Wi-Fi!
+- Native Android CLI (android.exe), ADB, Java 17, and Android SDK (API 35/36) are also installed on this PC if a pure Kotlin/Gradle project is requested.`,
 };
 
 function buildUploadsContextSummary(projectSlug) {
@@ -2055,12 +2197,14 @@ function scanWorkspaceArtifacts(workspace) {
       const hasIndexHtml = rels.has('index.html');
       const hasManifest = rels.has('manifest.json') || rels.has('manifest.webmanifest');
       const hasServiceWorker = rels.has('sw.js') || rels.has('service-worker.js');
-      const hasAndroidDir = fs.existsSync(path.join(full, 'android')) || rels.has('capacitor.config.json');
+      const hasAndroidDir = fs.existsSync(path.join(full, 'android')) || rels.has('capacitor.config.json') || fs.existsSync(path.join(full, 'gradlew.bat'));
+      const apkFile = files.find((f) => f.relPath.toLowerCase().endsWith('.apk'));
       const notesFiles = files.filter((f) => isNoteFile(f.relPath)).map((f) => f.relPath);
       const newestMs = files.reduce((m, f) => Math.max(m, Date.parse(f.updatedAt) || 0), fs.statSync(full).mtimeMs);
 
-      let platformTag = 'PC / Web';
-      if (hasAndroidDir) platformTag = 'PC + Android APK Ready';
+      let platformTag = 'PC + APK Buildable';
+      if (apkFile) platformTag = 'PC + Android APK Built ✓';
+      else if (hasAndroidDir) platformTag = 'Android Native Gradle';
       else if (hasManifest || hasServiceWorker) platformTag = 'PC + Android PWA';
 
       return {
@@ -2073,6 +2217,10 @@ function scanWorkspaceArtifacts(workspace) {
         hasManifest,
         hasServiceWorker,
         hasAndroidDir,
+        apkRelPath: apkFile ? apkFile.relPath : null,
+        apkBytes: apkFile ? apkFile.bytes : 0,
+        apkDownloadUrl: apkFile ? `/api/android/download-apk?project=${encodeURIComponent(dir.name)}` : null,
+        lanApkUrl: apkFile ? `http://${lanIp}:${PORT}/api/android/download-apk?project=${encodeURIComponent(dir.name)}` : null,
         platformTag,
         notesFiles,
         files: files.map(({ relPath, bytes, updatedAt }) => ({ relPath, bytes, updatedAt })),
@@ -2251,6 +2399,441 @@ function servePreview(req, res, pathname, urlObj) {
 }
 
 // ---------------------------------------------------------------------------
+// Native Android APK Compiler (aapt2 + javac + d8 + zipalign + apksigner)
+// & Multi-Phone USB/ADB Installer
+// ---------------------------------------------------------------------------
+function runProc(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const isBat = /\.(bat|cmd)$/i.test(cmd);
+    const child = spawn(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env || buildAugmentedEnv(),
+      shell: isBat,
+      windowsHide: true,
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => {
+      const s = d.toString();
+      out += s;
+      opts.onLog?.(s);
+    });
+    child.stderr.on('data', (d) => {
+      const s = d.toString();
+      err += s;
+      opts.onLog?.(s);
+    });
+    child.on('close', (code) => {
+      if (code === 0) resolve({ out, err });
+      else reject(new Error(`${path.basename(cmd)} failed (code ${code}): ${(err || out).slice(-900)}`));
+    });
+    child.on('error', reject);
+  });
+}
+
+function makeAndroidAppIconPng(destPng, labelChar = 'D') {
+  const safeChar = String(labelChar || 'D').slice(0, 1).toUpperCase().replace(/[^A-Z0-9]/g, 'A');
+  const script = `Add-Type -AssemblyName System.Drawing; $b = New-Object System.Drawing.Bitmap(192,192); $g = [System.Drawing.Graphics]::FromImage($b); $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias; $br = New-Object System.Drawing.Drawing2D.LinearGradientBrush((New-Object System.Drawing.Rectangle(0,0,192,192)), [System.Drawing.Color]::FromArgb(255,10,20,46), [System.Drawing.Color]::FromArgb(255,20,65,140), 45); $g.FillRectangle($br, 0, 0, 192, 192); $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255,56,189,248), 8); $g.DrawEllipse($pen, 16, 16, 160, 160); $font = New-Object System.Drawing.Font('Segoe UI', 82, [System.Drawing.FontStyle]::Bold); $sf = New-Object System.Drawing.StringFormat; $sf.Alignment = [System.Drawing.StringAlignment]::Center; $sf.LineAlignment = [System.Drawing.StringAlignment]::Center; $g.DrawString('${safeChar}', $font, [System.Drawing.Brushes]::White, (New-Object System.Drawing.RectangleF(0,0,192,192)), $sf); $g.Dispose(); $b.Save('${destPng.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose()`;
+  execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { windowsHide: true, timeout: 10000 });
+}
+
+async function ensureDebugKeystore(andEnv) {
+  const ksDir = path.join(os.homedir(), '.android');
+  fs.mkdirSync(ksDir, { recursive: true });
+  const ksPath = path.join(ksDir, 'deepseek-lab-debug.keystore');
+  if (fs.existsSync(ksPath)) return ksPath;
+  const keytool = path.join(andEnv.javaHome, 'bin', 'keytool.exe');
+  await runProc(keytool, [
+    '-genkeypair',
+    '-v',
+    '-keystore',
+    ksPath,
+    '-storepass',
+    'android',
+    '-alias',
+    'androiddebugkey',
+    '-keypass',
+    'android',
+    '-keyalg',
+    'RSA',
+    '-keysize',
+    '2048',
+    '-validity',
+    '10000',
+    '-dname',
+    'CN=DeepSeek Lab,O=Local,C=US',
+  ]);
+  return ksPath;
+}
+
+async function handleAndroidStatus(res) {
+  const andEnv = detectAndroidEnv();
+  const devices = listConnectedAndroidDevices();
+  sendJson(res, 200, {
+    ...andEnv,
+    devices,
+  });
+}
+
+async function handleAndroidBuildApk(req, res) {
+  const send = startSse(res);
+  const keepAlive = setInterval(() => {
+    if (!res.writableEnded) res.write(': keepalive\n\n');
+  }, 10000);
+
+  let tmpDir = null;
+  try {
+    const body = await readBody(req);
+    const workspace = body.workspace && fs.existsSync(body.workspace) ? body.workspace : DEFAULT_WORKSPACE;
+    const project = String(body.project || '').replace(/[^a-zA-Z0-9._-]/g, '');
+    const customAppName = String(body.appName || '').trim();
+    const projDir = path.resolve(workspace, project);
+
+    if (!project || !fs.existsSync(projDir)) {
+      send('error', { message: `Project folder "${project}" not found.` });
+      return res.end();
+    }
+
+    const andEnv = detectAndroidEnv();
+    if (!andEnv.apkReady) {
+      send('error', { message: 'Android SDK build-tools or JDK 17 not found on this machine.' });
+      return res.end();
+    }
+
+    const outApkName = `${project}-android.apk`;
+    const finalApkPath = path.join(projDir, outApkName);
+    const safePkgSeg = project.toLowerCase().replace(/[^a-z0-9]/g, '') || 'app';
+    const pkgSeg = /^[0-9]/.test(safePkgSeg) ? `app${safePkgSeg}` : safePkgSeg;
+    const packageName = `com.deepseeks.lab.${pkgSeg}`;
+    const appTitle =
+      customAppName ||
+      project
+        .replace(/[-_]+/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+
+    // Case 1: Native Gradle Android project (has gradlew.bat)
+    const gradleRoot = fs.existsSync(path.join(projDir, 'gradlew.bat'))
+      ? projDir
+      : fs.existsSync(path.join(projDir, 'android', 'gradlew.bat'))
+        ? path.join(projDir, 'android')
+        : null;
+
+    if (gradleRoot) {
+      send('apk_log', { step: 'gradle', message: `Detected native Gradle project at ${gradleRoot} — running assembleDebug…` });
+      await runProc(path.join(gradleRoot, 'gradlew.bat'), ['assembleDebug'], {
+        cwd: gradleRoot,
+        onLog: (chunk) => send('apk_log', { step: 'gradle', message: chunk.trim() }),
+      });
+      const built = walkFiles(path.join(gradleRoot, 'app', 'build', 'outputs', 'apk')).find((f) =>
+        f.relPath.endsWith('.apk')
+      );
+      if (!built) throw new Error('Gradle succeeded but no .apk found in app/build/outputs/apk');
+      fs.copyFileSync(built.fullPath, finalApkPath);
+      const stat = fs.statSync(finalApkPath);
+      send('apk_done', {
+        project,
+        packageName,
+        apkFile: outApkName,
+        apkPath: finalApkPath,
+        bytes: stat.size,
+        downloadUrl: `/api/android/download-apk?project=${encodeURIComponent(project)}`,
+        lanApkUrl: `http://${getLanIpv4()}:${PORT}/api/android/download-apk?project=${encodeURIComponent(project)}`,
+      });
+      return res.end();
+    }
+
+    // Case 2: Compile any HTML/CSS/JS/PWA project into a fast, signed Native Android WebView APK!
+    if (!fs.existsSync(path.join(projDir, 'index.html'))) {
+      send('error', { message: `Project "${project}" has neither index.html nor gradlew.bat to build an APK from.` });
+      return res.end();
+    }
+
+    send('apk_log', { step: 'prep', message: `Packaging "${appTitle}" (${packageName}) with Android SDK API ${andEnv.platformApi} + JDK 17…` });
+
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-apk-'));
+    const assetsWww = path.join(tmpDir, 'assets', 'www');
+    const resDir = path.join(tmpDir, 'res', 'mipmap-xxhdpi');
+    const compiledResDir = path.join(tmpDir, 'compiled_res');
+    const genDir = path.join(tmpDir, 'gen');
+    const srcDir = path.join(tmpDir, 'src', ...packageName.split('.'));
+    const classesDir = path.join(tmpDir, 'classes');
+    const dexDir = path.join(tmpDir, 'dex');
+
+    for (const d of [assetsWww, resDir, compiledResDir, genDir, srcDir, classesDir, dexDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    // 1. Copy clean web app assets into assets/www/
+    const appFiles = walkFiles(projDir).filter((f) => {
+      const lower = f.relPath.toLowerCase();
+      return (
+        !lower.endsWith('.apk') &&
+        lower !== 'project_notes.md' &&
+        lower !== 'build_session_log.md' &&
+        !lower.startsWith('_inputs/') &&
+        !lower.startsWith('android/')
+      );
+    });
+    for (const f of appFiles) {
+      const dst = path.join(assetsWww, f.relPath);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(f.fullPath, dst);
+    }
+    send('apk_log', { step: 'assets', message: `Bundled ${appFiles.length} app asset(s) into Android APK assets/www/` });
+
+    // 2. Launcher Icon (use project's icon PNG if available, otherwise render crisp 192x192 PNG)
+    const iconDest = path.join(resDir, 'ic_launcher.png');
+    const customIcon = appFiles.find((f) => /(^|\/)(icon|logo|ic_launcher).*\.png$/i.test(f.relPath));
+    if (customIcon) {
+      fs.copyFileSync(customIcon.fullPath, iconDest);
+    } else {
+      makeAndroidAppIconPng(iconDest, appTitle[0] || 'D');
+    }
+
+    // 3. Write AndroidManifest.xml
+    const xmlEsc = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+    const manifestPath = path.join(tmpDir, 'AndroidManifest.xml');
+    fs.writeFileSync(
+      manifestPath,
+      `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="${packageName}"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="${andEnv.platformApi}" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <application
+        android:label="${xmlEsc(appTitle)}"
+        android:icon="@mipmap/ic_launcher"
+        android:hardwareAccelerated="true"
+        android:usesCleartextTraffic="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+`,
+      'utf8'
+    );
+
+    // 4. Write native MainActivity.java (WebView host with Audio, LocalStorage, Back Nav & Fullscreen Dark Bars)
+    const mainJava = path.join(srcDir, 'MainActivity.java');
+    fs.writeFileSync(
+      mainJava,
+      `package ${packageName};
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.view.Window;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+public class MainActivity extends Activity {
+    private WebView webView;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Window w = getWindow();
+        w.setStatusBarColor(Color.parseColor("#0a0e13"));
+        w.setNavigationBarColor(Color.parseColor("#0a0e13"));
+
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.parseColor("#0a0e13"));
+        WebSettings s = webView.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setAllowFileAccess(true);
+        s.setAllowFileAccessFromFileURLs(true);
+        s.setAllowUniversalAccessFromFileURLs(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setUseWideViewPort(true);
+        s.setLoadWithOverviewMode(true);
+
+        webView.setWebViewClient(new WebViewClient());
+        webView.setWebChromeClient(new WebChromeClient());
+        setContentView(webView);
+        webView.loadUrl("file:///android_asset/www/index.html");
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+}
+`,
+      'utf8'
+    );
+
+    // 5. aapt2 compile + link
+    const aapt2 = path.join(andEnv.buildToolsDir, 'aapt2.exe');
+    const resZip = path.join(compiledResDir, 'res.zip');
+    const unsignedApk = path.join(tmpDir, 'unsigned.apk');
+    const alignedApk = path.join(tmpDir, 'aligned.apk');
+
+    send('apk_log', { step: 'aapt2', message: 'Compiling Android resources & manifest with aapt2…' });
+    await runProc(aapt2, ['compile', '--dir', path.join(tmpDir, 'res'), '-o', resZip]);
+    await runProc(aapt2, [
+      'link',
+      '-o',
+      unsignedApk,
+      '-I',
+      andEnv.platformJar,
+      '--manifest',
+      manifestPath,
+      '-A',
+      path.join(tmpDir, 'assets'),
+      '--java',
+      genDir,
+      '--min-sdk-version',
+      '24',
+      '--target-sdk-version',
+      String(andEnv.platformApi),
+      resZip,
+    ]);
+
+    // 6. javac compile MainActivity.java + generated R.java
+    send('apk_log', { step: 'javac', message: 'Compiling native MainActivity.java with JDK 17…' });
+    const javac = path.join(andEnv.javaHome, 'bin', 'javac.exe');
+    const rJava = path.join(genDir, ...packageName.split('.'), 'R.java');
+    const javaInputs = fs.existsSync(rJava) ? [mainJava, rJava] : [mainJava];
+    await runProc(javac, ['--release', '11', '-classpath', andEnv.platformJar, '-d', classesDir, ...javaInputs]);
+
+    // 7. d8 -> classes.dex
+    send('apk_log', { step: 'd8', message: 'Converting Java bytecode to Android classes.dex with d8…' });
+    const d8 = path.join(andEnv.buildToolsDir, 'd8.bat');
+    const classFiles = walkFiles(classesDir)
+      .filter((f) => f.relPath.endsWith('.class'))
+      .map((f) => f.fullPath);
+    await runProc(d8, ['--min-api', '24', '--lib', andEnv.platformJar, '--output', dexDir, ...classFiles]);
+
+    // 8. Add classes.dex into unsigned.apk using JDK jar tool
+    send('apk_log', { step: 'pack', message: 'Injecting classes.dex into APK archive…' });
+    const jarBin = path.join(andEnv.javaHome, 'bin', 'jar.exe');
+    await runProc(jarBin, ['uf', unsignedApk, '-C', dexDir, 'classes.dex']);
+
+    // 9. zipalign + apksigner
+    send('apk_log', { step: 'sign', message: 'Aligning & signing APK with local debug keystore…' });
+    const zipalign = path.join(andEnv.buildToolsDir, 'zipalign.exe');
+    const apksigner = path.join(andEnv.buildToolsDir, 'apksigner.bat');
+    const ksPath = await ensureDebugKeystore(andEnv);
+    await runProc(zipalign, ['-f', '-p', '4', unsignedApk, alignedApk]);
+    await runProc(apksigner, [
+      'sign',
+      '--ks',
+      ksPath,
+      '--ks-pass',
+      'pass:android',
+      '--key-pass',
+      'pass:android',
+      '--ks-key-alias',
+      'androiddebugkey',
+      '--out',
+      finalApkPath,
+      alignedApk,
+    ]);
+    await runProc(apksigner, ['verify', finalApkPath]);
+
+    const stat = fs.statSync(finalApkPath);
+    send('apk_done', {
+      project,
+      packageName,
+      appTitle,
+      apkFile: outApkName,
+      apkPath: finalApkPath,
+      bytes: stat.size,
+      downloadUrl: `/api/android/download-apk?project=${encodeURIComponent(project)}`,
+      lanApkUrl: `http://${getLanIpv4()}:${PORT}/api/android/download-apk?project=${encodeURIComponent(project)}`,
+    });
+  } catch (err) {
+    send('error', { message: err.message });
+  } finally {
+    clearInterval(keepAlive);
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (!res.writableEnded) res.end();
+  }
+}
+
+async function handleAndroidDownloadApk(res, urlObj) {
+  const workspace = urlObj.searchParams.get('workspace') || DEFAULT_WORKSPACE;
+  const project = String(urlObj.searchParams.get('project') || '').replace(/[^a-zA-Z0-9._-]/g, '');
+  const projDir = path.resolve(workspace, project);
+  if (!project || !fs.existsSync(projDir)) return sendJson(res, 404, { error: 'Project not found' });
+  const apk = walkFiles(projDir).find((f) => f.relPath.toLowerCase().endsWith('.apk'));
+  if (!apk) return sendJson(res, 404, { error: 'No built APK found yet. Click "Build Native Android (.apk)" first.' });
+  const buf = fs.readFileSync(apk.fullPath);
+  const name = path.basename(apk.fullPath);
+  res.writeHead(200, {
+    'Content-Type': 'application/vnd.android.package-archive',
+    'Content-Disposition': `attachment; filename="${name}"`,
+    'Content-Length': buf.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(buf);
+}
+
+async function handleAndroidInstallUsb(req, res) {
+  try {
+    const body = await readBody(req);
+    const workspace = body.workspace && fs.existsSync(body.workspace) ? body.workspace : DEFAULT_WORKSPACE;
+    const project = String(body.project || '').replace(/[^a-zA-Z0-9._-]/g, '');
+    const serial = String(body.serial || '').trim(); // empty or 'all' installs to all connected phones
+    const andEnv = detectAndroidEnv();
+    if (!andEnv.adbBin) return sendJson(res, 500, { error: 'adb.exe not found' });
+
+    const projDir = path.resolve(workspace, project);
+    const apk = walkFiles(projDir).find((f) => f.relPath.toLowerCase().endsWith('.apk'));
+    if (!apk) return sendJson(res, 404, { error: 'Build the APK first before installing to phone.' });
+
+    const devices = listConnectedAndroidDevices().filter((d) => d.state === 'device');
+    const targets = serial && serial !== 'all' ? devices.filter((d) => d.serial === serial) : devices;
+    if (!targets.length) {
+      return sendJson(res, 400, {
+        error:
+          'No authorized Android phone detected over USB. Plug in your phone, turn on USB Debugging (Settings → Developer Options), and tap "Allow USB debugging" on your phone screen.',
+      });
+    }
+
+    const safePkgSeg = project.toLowerCase().replace(/[^a-z0-9]/g, '') || 'app';
+    const pkgSeg = /^[0-9]/.test(safePkgSeg) ? `app${safePkgSeg}` : safePkgSeg;
+    const packageName = `com.deepseeks.lab.${pkgSeg}`;
+
+    const results = [];
+    for (const dev of targets) {
+      try {
+        const inst = await runProc(andEnv.adbBin, ['-s', dev.serial, 'install', '-r', apk.fullPath]);
+        // Try launching the app immediately on the phone!
+        await runProc(andEnv.adbBin, ['-s', dev.serial, 'shell', 'am', 'start', '-n', `${packageName}/.MainActivity`]).catch(() => {});
+        results.push({ serial: dev.serial, model: dev.model, ok: true, output: (inst.out + inst.err).trim() });
+      } catch (e) {
+        results.push({ serial: dev.serial, model: dev.model, ok: false, error: e.message });
+      }
+    }
+
+    sendJson(res, 200, { ok: results.every((r) => r.ok), installedCount: results.filter((r) => r.ok).length, results });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Static File Serving
 // ---------------------------------------------------------------------------
 const MIME = {
@@ -2386,6 +2969,18 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && pathname === '/api/artifacts/download') {
       return await handleArtifactsDownload(res, urlObj);
+    }
+    if (req.method === 'GET' && pathname === '/api/android/status') {
+      return await handleAndroidStatus(res);
+    }
+    if (req.method === 'POST' && pathname === '/api/android/build-apk') {
+      return await handleAndroidBuildApk(req, res);
+    }
+    if (req.method === 'GET' && pathname === '/api/android/download-apk') {
+      return await handleAndroidDownloadApk(res, urlObj);
+    }
+    if (req.method === 'POST' && pathname === '/api/android/install-usb') {
+      return await handleAndroidInstallUsb(req, res);
     }
     if (req.method === 'GET' && pathname.startsWith('/preview/')) {
       return servePreview(req, res, pathname, urlObj);

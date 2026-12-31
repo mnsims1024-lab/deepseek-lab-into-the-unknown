@@ -187,14 +187,24 @@ async function loadStatus() {
       const t = data.platforms.nativeAndroidTools || {};
       const detected = [
         'Node.js',
-        t.python ? 'Python' : null,
-        t.java ? 'Java' : null,
+        t.java ? 'JDK 17' : null,
+        data.platforms.androidApkReady ? `Android SDK API ${data.platforms.androidPlatformApi}` : null,
         t.adb ? 'ADB' : null,
         t.androidCli ? 'Android CLI' : null,
-        t.gradle ? 'Gradle' : null,
-        t.flutter ? 'Flutter' : null,
+        t.python ? 'Python' : null,
       ].filter(Boolean);
-      $('platformToolsHint').innerHTML = `Phone Wi-Fi preview: <code>${escHtml(data.platforms.lanBaseUrl)}</code> · Local tools: ${escHtml(detected.join(', '))}`;
+      const topLine = $('platformStatusBox')?.querySelector('.mono');
+      if (topLine) {
+        topLine.textContent = data.platforms.androidApkReady
+          ? `✓ PC + Native Android (.apk) Ready (API ${data.platforms.androidPlatformApi})`
+          : '✓ PC + Android PWA Ready';
+      }
+      $('platformToolsHint').innerHTML = `Phone Wi-Fi: <code>${escHtml(data.platforms.lanBaseUrl)}</code> · Tools: ${escHtml(detected.join(', '))}`;
+      if ($('apkSdkBadge')) {
+        $('apkSdkBadge').textContent = data.platforms.androidApkReady
+          ? `SDK API ${data.platforms.androidPlatformApi} · Ready`
+          : 'SDK Missing';
+      }
     }
 
     renderModelSelects();
@@ -1758,6 +1768,19 @@ function selectArtifact(proj) {
   $('dlProjectBtn').href = `/api/artifacts/download?workspace=${ws}&project=${pEnc}&mode=project`;
   $('dlNotesBtn').href = `/api/artifacts/download?workspace=${ws}&project=${pEnc}&mode=notes`;
 
+  if (proj.apkDownloadUrl) {
+    $('dlApkBtn').classList.remove('hidden');
+    $('dlApkBtn').href = `${proj.apkDownloadUrl}&workspace=${ws}`;
+    $('dlApkBtn').textContent = `⬇ Download .apk (${formatFileSize(proj.apkBytes)})`;
+    $('copyApkLanBtn').classList.remove('hidden');
+    $('copyApkLanBtn').dataset.url = proj.lanApkUrl || proj.apkDownloadUrl;
+  } else {
+    $('dlApkBtn').classList.add('hidden');
+    $('copyApkLanBtn').classList.add('hidden');
+  }
+  $('apkBuildLogBox').classList.add('hidden');
+  refreshConnectedPhones();
+
   if (proj.previewUrl) {
     $('artPreviewBar').classList.remove('hidden');
     $('artOpenPreviewBtn').href = `${proj.previewUrl}?workspace=${ws}`;
@@ -1792,6 +1815,116 @@ async function viewArtifactFile(projectName, relFile) {
   $('artFileViewer').classList.remove('hidden');
   $('artViewerTitle').textContent = `${projectName}/${relFile}`;
   $('artViewerPre').textContent = data.content || '';
+}
+
+async function buildSelectedArtifactApk() {
+  if (!state.selectedArtifact) return;
+  const proj = state.selectedArtifact.name;
+  const btn = $('buildApkBtn');
+  btn.disabled = true;
+  btn.textContent = 'Building Android .apk…';
+  $('apkBuildLogBox').classList.remove('hidden');
+  $('apkBuildLogPre').textContent = `Starting native Android APK build for "${proj}"…\n`;
+
+  try {
+    await streamSse(
+      '/api/android/build-apk',
+      {
+        workspace: $('workspaceInput')?.value?.trim() || '',
+        project: proj,
+      },
+      {
+        apk_log(d) {
+          const pre = $('apkBuildLogPre');
+          pre.textContent += `[${d.step || 'apk'}] ${d.message}\n`;
+          pre.scrollTop = pre.scrollHeight;
+        },
+        apk_done(d) {
+          const pre = $('apkBuildLogPre');
+          pre.textContent += `✓ SIGNED APK READY: ${d.apkFile} (${formatFileSize(d.bytes)}) · pkg ${d.packageName}\n`;
+          pre.scrollTop = pre.scrollHeight;
+          toast(`Built signed Android APK: ${d.apkFile}!`);
+          loadArtifacts();
+        },
+        error(e) {
+          const pre = $('apkBuildLogPre');
+          pre.textContent += `✗ ERROR: ${e.message}\n`;
+          toast(`APK build failed: ${e.message}`);
+        },
+      }
+    );
+  } catch (err) {
+    toast(`APK build error: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🤖 Build Native Android (.apk)';
+  }
+}
+
+async function refreshConnectedPhones() {
+  const list = $('connectedPhonesList');
+  if (!list) return;
+  try {
+    const data = await fetch('/api/android/status').then((r) => r.json());
+    const devices = data.devices || [];
+    if (!devices.length) {
+      list.innerHTML =
+        '<div class="empty-mini">No USB phone detected right now. Plug in either Android phone with USB Debugging ON and click <strong>Scan Phones</strong> — or tap the Wi-Fi .apk link on your phone!</div>';
+      return;
+    }
+    const hasApk = Boolean(state.selectedArtifact?.apkDownloadUrl);
+    list.innerHTML =
+      devices
+        .map(
+          (d) => `
+          <div class="skill-pick-row">
+            <div class="skill-pick-info">
+              <strong>📱 ${escHtml(d.model)} (${escHtml(d.serial)})</strong>
+              <span>Status: ${escHtml(d.state)}${d.state === 'unauthorized' ? ' — Tap "Allow USB Debugging" on your phone screen!' : ''}</span>
+            </div>
+            <button class="mini-btn install-phone-btn" data-serial="${escHtml(d.serial)}" ${d.state === 'device' && hasApk ? '' : 'disabled'}>
+              ${hasApk ? 'Install & Launch' : 'Build APK First'}
+            </button>
+          </div>`
+        )
+        .join('') +
+      (devices.filter((d) => d.state === 'device').length > 1 && hasApk
+        ? `<button class="btn btn-secondary install-all-phones-btn" style="margin-top:6px;justify-content:center;">📱 Install &amp; Launch on ALL ${devices.filter((d) => d.state === 'device').length} Phones</button>`
+        : '');
+
+    list.querySelectorAll('.install-phone-btn').forEach((b) => {
+      b.addEventListener('click', () => installApkOnPhone(b.dataset.serial, b));
+    });
+    const allBtn = list.querySelector('.install-all-phones-btn');
+    if (allBtn) allBtn.addEventListener('click', () => installApkOnPhone('all', allBtn));
+  } catch (err) {
+    list.innerHTML = `<div class="empty-mini">Phone scan error: ${escHtml(err.message)}</div>`;
+  }
+}
+
+async function installApkOnPhone(serial, btn) {
+  if (!state.selectedArtifact) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Installing…';
+  try {
+    const res = await fetch('/api/android/install-usb', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace: $('workspaceInput')?.value?.trim() || '',
+        project: state.selectedArtifact.name,
+        serial,
+      }),
+    }).then((r) => r.json());
+    if (res.error) throw new Error(res.error);
+    toast(`Installed & launched on ${res.installedCount} Android phone(s)!`);
+  } catch (err) {
+    toast(`USB install error: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1954,6 +2087,18 @@ function init() {
 
   // Artifact Room events
   $('refreshArtifactsBtn').addEventListener('click', loadArtifacts);
+  $('buildApkBtn').addEventListener('click', buildSelectedArtifactApk);
+  $('refreshPhonesBtn').addEventListener('click', () => {
+    refreshConnectedPhones();
+    toast('Scanning USB for connected Android phones…');
+  });
+  $('copyApkLanBtn').addEventListener('click', async () => {
+    const url = $('copyApkLanBtn').dataset.url;
+    if (url) {
+      await navigator.clipboard.writeText(url);
+      toast('Copied Phone Wi-Fi .apk download link!');
+    }
+  });
   $('artCloseViewerBtn').addEventListener('click', () => $('artFileViewer').classList.add('hidden'));
   $('artCopyLanBtn').addEventListener('click', async () => {
     const url = $('artLanUrl').textContent;
