@@ -167,11 +167,10 @@ async function loadStatus() {
       $('claudeBinShort').textContent = 'Set path below';
     }
 
-    // Pick smart default model: GPT-OSS-20B first, then DeepSeek, then any local model.
+    // Pick smart default model: DeepSeek first (user's #1 builder preference), then GPT-OSS, then any model.
     const preferred =
-      state.models.find((m) => /gpt-oss/i.test(m.name) && /20b/i.test(m.name))?.name ||
-      state.models.find((m) => /gpt-oss/i.test(m.name))?.name ||
       state.models.find((m) => /deepseek/i.test(m.name))?.name ||
+      state.models.find((m) => /gpt-oss/i.test(m.name) && /20b/i.test(m.name))?.name ||
       state.models[0]?.name ||
       '';
 
